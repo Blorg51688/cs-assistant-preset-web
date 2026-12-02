@@ -1,0 +1,4 @@
+- 10:00:00 | resynth | send | to=verify-id; chars=88; lines=1; path_only=是
+- 10:02:00 | resynth | send | to=coord; chars=1840; lines=24; path_only=否
+- 10:03:00 | resynth | send | to=solve-id; chars=920; lines=9; path_only=否
+- 10:04:00 | resynth | send | to=coord; chars=340; lines=1; path_only=否

@@ -1,0 +1,3 @@
+{"type": "session", "id": "cs-bad", "agentPreset": "standard"}
+{"type": "agent-preset/selected", "data": {"agentPreset": "cs-hw-coord"}}
+{"type": "request/header", "data": {"header": {"tools": [{"name": "bash"}, {"name": "read"}, {"name": "subagent"}, {"name": "list_agents"}]}}}

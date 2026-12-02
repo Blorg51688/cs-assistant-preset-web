@@ -1,0 +1,24 @@
+{
+  "name": "cs-assistant-preset-web",
+  "version": "1.2.0",
+  "private": false,
+  "type": "module",
+  "engines": {
+    "dsh": ">=0.2.2-rc.1"
+  },
+  "exports": {
+    ".": "./cordis.patch.yml",
+    "./filters/tool-filter": "./filters/tool-filter.mjs",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "description": "计科助手（Web 版）预设族：四级作业线 + 资料整理线的 DSH 预设插件包",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Blorg51688/cs-assistant-preset-web.git"
+  }
+}

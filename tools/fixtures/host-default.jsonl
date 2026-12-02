@@ -1,0 +1,2 @@
+{"type": "session", "id": "host-default", "agentPreset": "standard"}
+{"type": "request/header", "data": {"header": {"tools": [{"name": "bash"}, {"name": "subagent"}, {"name": "subagent_fork"}]}}}

@@ -1,0 +1,2 @@
+{"type": "session", "id": "worker-ok", "agentPreset": "cs-hw-worker"}
+{"type": "request/header", "data": {"header": {"tools": [{"name": "bash"}, {"name": "read"}, {"name": "subagent_verify"}]}}}
