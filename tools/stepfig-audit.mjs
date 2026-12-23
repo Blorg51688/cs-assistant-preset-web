@@ -40,16 +40,29 @@ for (const f of fs.readdirSync(prodDir).filter((x) => x.endsWith('.md'))) {
     else if (/^##\s/.test(ln)) inExam = false
     for (const m of ln.matchAll(/figures\/[^)\s]*?p(\d+)[-_]/g)) prodPages.add(+m[1])
     if (!inExam) return
-    const m2 = ln.match(/!\[[^\]]*\]\(figures\/[^)\s]*?p(\d+)[-_]/)
+    const m2 = ln.match(/!\[[^\n]*?\]\(figures\/[^)\s]*?p(\d+)[-_]/)
     if (!m2) return
     const near = lines.slice(Math.max(0, i - 4), i).join('\n')
     const st = near.match(/第\s*([0-9一二三四五六七八九十]{1,3})\s*步/) || ln.match(/第\s*([0-9一二三四五六七八九十]{1,3})\s*步/)
     if (st) placed.add(`${+m2[1]}#${num(st[1])}`)
   })
 }
-// 3) 拒收理由（_meta/溯源与缺口-*.md 里提到该页 + 文字/表）
+// 3) 拒收理由（_meta 里提到该页 + 文字/表）。两个合法落点：
+//    a) 溯源与缺口-*.md（三件套主档，正文「不选要在溯源与缺口写理由」）
+//    b) 入选图-*.md 的「未入选」节——实测 B5 把理由写在这里、溯源只留指针（2026-12-19 操作实测），
+//       只读 a 会把已写明的理由判成漏贴。只取未入选节，避免入选表行里「表格」等词误判。
 let metaText = ''
-try { for (const f of walk(metaDir)) if (/溯源与缺口.*\.md$/.test(f)) metaText += fs.readFileSync(f, 'utf8') } catch { /* 没有就空 */ }
+try {
+  for (const f of walk(metaDir)) {
+    if (/溯源与缺口.*\.md$/.test(f)) metaText += fs.readFileSync(f, 'utf8') + '\n'
+    else if (/入选图.*\.md$/.test(f)) {
+      const txt = fs.readFileSync(f, 'utf8')
+      const lines = txt.split('\n')
+      const k = lines.findIndex((l) => /^#{1,4}\s.*(未入选|不选|弃选|未收)/.test(l))
+      if (k >= 0) metaText += lines.slice(k).join('\n') + '\n'
+    }
+  }
+} catch { /* 没有就空 */ }
 // 三类合法拒收（与 verify persona 判据 6 同口径）：① 已用文字/表在某节还原；② 采集标不清；
 // ③ 同树逐帧不增信息（骨架/终态已贴）。允许的落点措辞：文字/表格/表｜已还原/已体现/已给出｜同拓扑/逐帧/骨架。
 // 裸「表」会把「表示/表达/图表」判成合法拒收（fail-open）——只认明确搭配。
@@ -57,9 +70,25 @@ const REJ_WORD = '文字|表格|表里|用表|以表|表还原|已还原|已体�
 // 页段写法 `p13-24` 也要认：卡里一张不收理由常覆盖整段页。
 // 窗口 200（原 100）：实测某轮 B3 的 p32 拒收理由写在页号后 138 字符处（先叙「三张位域表逐段还原」再点题），
 // 100 窗口漏判成「未贴也没写理由」——理由写得越具体越容易被误报，是反向激励。
-const rejected = (page) => new RegExp(`p\\s*${page}(?:\\s*[-–~至]\\s*\\d+)?\\b[^\\n]{0,200}(${REJ_WORD})`).test(metaText)
+// 页段覆盖全部页：旧式只认「段起点／段终点」，段中页（p24-p32 里的 25..31）判不中 →
+// 「p24-p32 已用文字还原」被报成 5 张 MISSING（2026-12-19 操作系统原理实测）。
+// 现在扫出所有 pA-pB 段，page 落在 [A,B] 内且段后/段前 200 字内有拒收词即认。
+const rangeAfter = new RegExp(`p\\s*(\\d+)\\s*[-–~至]\\s*p?\\s*(\\d+)\\b[^\\n]{0,200}(${REJ_WORD})`, 'g')
+const rangeBefore = new RegExp(`(${REJ_WORD})[^\\n]{0,200}p\\s*(\\d+)\\s*[-–~至]\\s*p?\\s*(\\d+)`, 'g')
+const inRange = (page) => {
+  for (const m of metaText.matchAll(rangeAfter)) {
+    const a = +m[1], b = +m[2]
+    if (page >= Math.min(a, b) && page <= Math.max(a, b)) return true
+  }
+  for (const m of metaText.matchAll(rangeBefore)) {
+    const a = +m[2], b = +m[3]
+    if (page >= Math.min(a, b) && page <= Math.max(a, b)) return true
+  }
+  return false
+}
+const rejected = (page) => new RegExp(`p\\s*${page}(?:\\s*[-–~至]\\s*p?\\s*\\d+)?\\b[^\\n]{0,200}(${REJ_WORD})`).test(metaText)
   || new RegExp(`(${REJ_WORD})[^\\n]{0,200}p\\s*${page}\\b`).test(metaText)
-  || new RegExp(`p\\s*\\d+\\s*[-–~至]\\s*${page}\\b[^\\n]{0,200}(${REJ_WORD})`).test(metaText)
+  || inRange(page)
 
 const rows = cards.map((c) => {
   if (placed.has(`${c.page}#${c.step}`)) return { ...c, verdict: 'OK' }
@@ -75,12 +104,11 @@ const missing = rows.filter((r) => r.verdict === 'MISSING')
 const noFigWarn = []
 try {
   const hd = path.join(metaDir, 'handoff')
-    const dumps = []
+  const dumps = []
   for (const f of (fs.existsSync(hd) ? fs.readdirSync(hd) : [])) {
     if (!/^synth-to-solve-.*\.json$/.test(f)) continue
     let d; try { d = JSON.parse(fs.readFileSync(path.join(hd, f), 'utf8')) } catch { continue }
     const fac = d.facts || {}
-    fac.cards = (fac.cards || []).map((c) => (path.isAbsolute(c) ? c : path.resolve(hd, c)))
     dumps.push({ f, fac, figs: fac.figures || [] })
   }
   // 一卡可能被拆成多个单元派（例：3.11-a 算 f(p)、3.11-b 用同一张题面图）——
@@ -88,15 +116,15 @@ try {
   const covered = new Set()
   for (const { fac, figs } of dumps) {
     if (!figs.length || (figs.length === 1 && figs[0] === '无')) continue
-    for (const c of fac.cards || []) covered.add(`${fac.block}|${c}`)
+    for (const c of fac.cards || []) covered.add(`${fac.block}|${path.relative(metaDir, c)}`)
   }
-  for (const { f: fname, fac, figs } of dumps.map((x) => ({ ...x, f: path.join(hd, x.f) }))) {
+  for (const { f, fac, figs } of dumps) {
     if (figs.length && !(figs.length === 1 && figs[0] === '无')) continue
     for (const c of fac.cards || []) {
-      if (covered.has(`${fac.block}|${c}`)) continue
+      if (covered.has(`${fac.block}|${path.relative(metaDir, c)}`)) continue
       let t; try { t = fs.readFileSync(c, 'utf8') } catch { continue }
       if (!t.split('\n').some((ln) => /\[图\]/.test(ln) && FACE_RE.test(ln))) continue
-      noFigWarn.push({ receipt: fname, card: path.relative(metaDir, c) })
+      noFigWarn.push({ receipt: f, card: path.relative(metaDir, c) })
       break
     }
   }

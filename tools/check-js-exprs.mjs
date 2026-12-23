@@ -23,24 +23,6 @@ if (!fs.existsSync(abs)) {
 
 // 与 loader 一致：baseUrl = 承载这些表达式的配置文件 URL
 const baseUrl = new URL(`file://${abs}`);
-// 表达式里的 `createRequire(baseUrl).resolve('<本包名>/package.json')` 依赖「包已安装到某个
-// node_modules 里」。直接在源码目录跑本脚本时该解析必然失败——把自身目录注册成那个包的定位路径，
-// 让自检在 clone 后未安装的仓库里同样可跑（生产安装态不受影响）。
-const SELF_PKG = '@local/dsh-cs-assistant-preset-web'
-try {
-  const { createRequire } = await import('node:module')
-  const probe = createRequire(baseUrl)
-  probe.resolve(`${SELF_PKG}/package.json`)
-} catch {
-  const { Module } = await import('node:module')
-  const orig = Module._resolveFilename
-  Module._resolveFilename = function (request, ...rest) {
-    if (request === SELF_PKG || request.startsWith(`${SELF_PKG}/`)) {
-      return path.join(path.dirname(abs), request.slice(SELF_PKG.length).replace(/^\/?/, '') || 'package.json')
-    }
-    return orig.call(this, request, ...rest)
-  }
-}
 const evaluate = new Function('ctx', 'expr', 'with (ctx) { return eval(expr) }');
 
 const lines = fs.readFileSync(abs, 'utf8').split('\n');

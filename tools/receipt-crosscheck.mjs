@@ -12,8 +12,8 @@
 //      （R3 没记 sha / md 解析不到 / 读不出）⇒ 判未裁定（fail-closed）**；两轮块不走免确认，不受影响。
 //   ④ **预审后成品被改**：F4-verify(phase=预审).product_sha 必须 == 首份 R3 实际读到的 sha。
 //      不等＝回执发出后统合又改了成品，复核评的不是同一份。
-//   ⑤ **确认轮早于修复**：F4-verify(phase=确认).created_at 必须 ≥ 同一批产物的最后修改时刻。
-//      早于＝没修就发确认，复核必然读到改前文本（实测：在既往一轮成品上，两块确认轮分别早于成品落盘，复核读的是改前文本）。
+//   ⑤ **终局时序**：最终 PASS 时，最后一份确认/裁决 F4 的文件 mtime 必须 ≥ 该块产物最后修改时刻。
+//      早于＝定稿前已发终局复核；中间轮后的修复属于正常流程。
 // 退出码：① 有块未裁定 / ② 预算止损却 PASS / ③ 单轮缺「未动」证据 / ④ 预审后成品被改 /
 //         ⑤ 确认轮早于修复 / 手写回执 / 自解嫌疑 / 越权引图 → 1。
 //         （④⑤ 是「判据另计」，与「块级不合格」分开计数——同一块可能既未裁定又违反时序判据。）
@@ -33,6 +33,8 @@ const files = fs.readdirSync(hd);
 let overRounds = 0; const overRoundEx = [];
 const dupConfirmEx = [];   // 两次确认无裁决：只提示不定罪（历史形态）
 const synths = files.filter((f) => /^synth-to-coord-B.+\.json$/.test(f)).sort();
+// SUSPECT 做实覆盖（2026-12-18 审计 P1）：块号 → 该块最终 R3 的 suspect_disposition.rule 集合。
+const suspectDone = new Map();
 if (!synths.length) { console.log('没有 synth-to-coord-*.json，跳过'); process.exit(0); }
 
 const mtimeMs = (p) => { try { return fs.statSync(p).mtimeMs; } catch { return null; } };
@@ -115,16 +117,23 @@ for (const f of synths) {
   }
   const want = j.facts.verify;
   const got = last ? last.facts.verdict : '（无 R3-verify）';
+  // 收 SUSPECT 做实集合（取预审份；确认/裁决轮沿用，不重开嫌疑）
+  {
+    // 预审份＝created_at 最早的一份（2026-12-19 审计 P2-5：原来 pre[0] 取 readdir 序，不稳定）
+    const all = vs.map((v) => ({ v, d: JSON.parse(fs.readFileSync(path.join(hd, v), 'utf8')) }))
+      .sort((a, b) => String(a.d.created_at).localeCompare(String(b.d.created_at)));
+    const first = all[0]?.d || last;
+    const src = first.facts.suspect_disposition || [];
+    suspectDone.set(blk, new Set(src.map((x) => x.rule).filter(Boolean)));
+  }
   const st = last ? last.facts.status : undefined;
   if (last && !st) noStatus++;
   // 未跑 ≠ 零发现：预算止损却判 PASS，等于把「没查」当成「没问题」；
-  // PASS 却缺 status 同理——没有 status 就无法证明三条判据都核过（老回执按未裁定，别据此改历史成品）。
+  // PASS 却缺 status 同理——没有 status 就无法证明本轮必核项都核过（老回执按未裁定，别据此改历史成品）。
   const budgetPass = !!last && st === 'budget-stopped' && got === 'PASS';
   if (budgetPass) badBudget++;
   const noStatusPass = !!last && !st && got === 'PASS';
   const consistent = last && got === want && !budgetPass && !noStatusPass;
-  // 可交付＝复核真的放行：最终 verdict 必须是 PASS。FAIL 即使被如实抄下来，块也没过关。
-  const deliverable = consistent && got === 'PASS';
   const rounds = vs.length;
   // 轮次上限（2026-11-26 用户口径）：预审 → 确认 → 裁决 最多三轮；>3 轮＝多轮拖成瓶颈。
   // 数验回执即可（不依赖 F4 是否齐）；两次 phase=确认 而无 裁决 属历史形态，只提示、不定罪。
@@ -202,8 +211,10 @@ for (const f of synths) {
     }
   } else untouchedWhy.push('R3 缺 created_at');
   const badRounds = rounds < 2 && !(got === 'PASS' && untouched);
+  // 逐块「可交付」与块级不合格计数使用同一个结论。
+  const deliverable = consistent && got === 'PASS' && !badRounds;
   const notes = `${badRounds ? `  ← 单轮缺「成品未改」证据(${untouchedWhy.join('/') || '预审后产物被改'})` : ''}${budgetPass ? '  ← 预算止损却判 PASS(未核项不得计 PASS)' : ''}${noStatusPass ? '  ← 缺 status 却判 PASS(无法证明核完)' : ''}`;
-  if (!deliverable || badRounds) fail++;
+  if (!deliverable) fail++;
   if (badRounds) warn++;
   console.log(`${String(blk).padEnd(5)} ${String(want).padEnd(11)} ${String(got).padEnd(18)} ${String(rounds).padEnd(5)} ${String(st ?? '—').padEnd(16)} ${consistent ? '是' : '否'}    ${deliverable ? 'OK' : '未裁定'}${notes}`);
 }
@@ -225,6 +236,19 @@ let badFigRef = 0;
       if (base === '无') continue; // 显式"本题无图"哨兵不是图名
       set.add(base); givenAll.add(base);
     }
+    // **派单 cards 指向的卡文件里的图号也算「发给它的材料」**（2026-12-14 人工智能导论Ⅰ 实测）：
+    // 解题员读到的卡里本来就写着 `[图] 图号=R5-U7-f1`，引用它做题干冲突证据不是「自己找图」；
+    // 判据只认 figures 会把「材料里给的」误判成越权。越权的本义是**离开派单去别处找图**。
+    for (const c of d.facts.cards || []) {
+      const rel = String(c);
+      const abs = path.isAbsolute(rel) ? rel : path.join(path.dirname(hd), rel)
+      const cands = [abs, path.join(path.dirname(hd), '..', rel), path.join(path.dirname(hd), '..', '..', rel)]
+      for (const cand of cands) {
+        let txt = ''; try { txt = fs.readFileSync(cand, 'utf8') } catch { continue }
+        for (const g of txt.matchAll(/图号\s*=\s*([A-Za-z0-9]+-U\d+(?:-[a-z])?-f\d+)/g)) { set.add(g[1]); givenAll.add(g[1]) }
+        break
+      }
+    }
     givenByBlock.set(blk, set);
   }
   for (const f of files) {
@@ -232,8 +256,10 @@ let badFigRef = 0;
     let md = ''; try { md = fs.readFileSync(path.join(hd, f), 'utf8'); } catch { continue; }
     // 两种引用都认：老回执写文件名（FIG-p5-1.png），新回执写图号（R3-U7-f2）——
     // F3.figures 已从「路径」改成「图号」（裁图在入选图之后才发生，路径必假）。
+    // 图号前的中文（`图R5-U9-f3`、`见图 R5-U9-f3`）不是图号的一部分，先剥掉再比
     const refs = [...(md.match(/FIG-[^\s`）)]+\.(?:png|jpe?g|svg)/gi) || []),
-                  ...(md.match(/[A-Za-z0-9\u4e00-\u9fa5]{1,12}-U\d+(?:-[a-z])?-f\d+/g) || [])];
+                  ...(md.match(/[A-Za-z0-9\u4e00-\u9fa5]{1,12}-U\d+(?:-[a-z])?-f\d+/g) || [])
+                    .map((r) => r.replace(/^[\u4e00-\u9fa5]+/, ''))];
     const own = givenByBlock.get(blockOf(f)) ?? givenAll; // 块号解析不出才退回全课并集
     for (const r of refs) if (!own.has(path.basename(r))) { badFigRef++; console.log(`⚠ ${f} 引用了 ${r}，但该块 F3-solve.figures 里没有——解题不得自己找图`); }
   }
@@ -309,7 +335,6 @@ let badConfirmOrder = 0; const badConfirmEx = [];
 const unresolved = [];
 let stalePre = 0; const stalePreEx = [];
 let preTwoRound = 0;
-// 两次确认而无裁决已并入 overRounds（2026-11-26 审计 P1：它正是改三轮的动机样本，不该被豁免）
 // sha 比对前必须**归一**：emit 侧的 product_sha 常带 `sha256:` 前缀、R3 侧不带（2026-11-24 演练：
 // B1 两侧是同一个哈希，只差前缀，被判「预审后成品被改」→ 恒红）。恒红的判据等于没有判据。
 const normSha = (v) => String(v ?? '').replace(/^sha256:/i, '').trim();
@@ -328,10 +353,9 @@ for (const f of synths) {
   for (const d of f4s) {
     const sha = d.facts.product_sha;
     if (d.facts.phase === '预审') {
-      // **两轮块不比预审 sha**：预审 FAIL → 修 → 确认是正常路径，成品本来就该变；拿预审 sha 跟 r1 比
-      // 恒不相等（2026-11-24 演练 B3：2 轮块被误判）。两轮块由「确认轮时刻」那条判据管。
-      const twoRound = f4s.some((x) => x.facts.phase === '确认' || x.facts.phase === '裁决');
-      if (twoRound) { preTwoRound++; continue; }
+      // 比较对象固定**首轮** R3：预审声明交出的就是那一版，后续确认/裁决读新稿属合法修复，
+      // 不拿它们比。多轮块同样适用（旧实现遇确认/裁决整块跳过，等于「预审后成品被改」在
+      // 三轮块上永远不查——2026-12-11 下洗 review 指出的取证缺口）。
       const r1 = r3s.length ? normSha(r3s[0].facts.product_sha) : undefined;
       const sc = normSha(sha);
       if (sc && r1 && sc !== r1) { stalePre++; preMismatch.add(blk); if (stalePreEx.length < 5) stalePreEx.push(`${blk}(预审 ${sc.slice(0, 8)} ≠ 复核读到 ${r1.slice(0, 8)})`); }
@@ -429,4 +453,40 @@ if (preShaMissing) {
 }
 // unresolved＝「产物没解析到」：单轮块的免确认证据与每份 F4 的时序判据都靠它，缺了就是没查（审计 P2）
 if (unresolved.length) console.log(`\n→ 产物未解析到 ${unresolved.length} 处（${unresolved.join('、')}）：这些块的时序/未动判据整段跳过——不是「没问题」，是「没查」。`);
+
+// SUSPECT 做实覆盖：收口-check.txt 里 `? [Sxx]` 报出的规则，必须在对应块 R3.suspect_disposition 里有做实记录。
+// 收口-check.txt 不存在＝历史课程，跳过（不倒查旧回执）。块号映射：段头 `■ NN-*.md` → B<NN 的整数>。
+{
+  const chk = path.join(dir, '_meta', '收口-check.txt');
+  if (!fs.existsSync(chk)) {
+    // 新式回执带 suspect_disposition 却缺 收口-check.txt＝忘留档，SUSPECT 覆盖无从对账（不得静默跳过）
+    let newStyle = false;
+    for (const v of files) {
+      if (!/^verify-to-synth-.*\.json$/.test(v)) continue;
+      try { const d = JSON.parse(fs.readFileSync(path.join(hd, v), 'utf8')); if (d.facts && 'suspect_disposition' in d.facts) newStyle = true; } catch { /* 坏回执另查 */ }
+    }
+    if (newStyle) { console.log('⚠ 缺 _meta/收口-check.txt：SUSPECT 覆盖无从对账（新式回执在场＝不得静默免检）'); fail += 1; }
+  } else {
+    const txt = fs.readFileSync(chk, 'utf8');
+    let cur = null; const need = new Map();
+    for (const ln of txt.split('\n')) {
+      const hd2 = ln.match(/^■\s*([^\s\[]+)/);
+      if (hd2) {
+        const m = hd2[1].match(/^(\d{2})-/);
+        // 块成品＝NN-(01..99)；00 全景与合并件（术语表/考点清单）不归属任何块，不继承上一块号
+        cur = m && m[1] !== '00' ? 'B' + Number(m[1]) : null;
+        continue;
+      }
+      const r = ln.match(/\?\s*\[(S\d+|S\?)\]/);
+      if (r && cur) { if (!need.has(cur)) need.set(cur, new Set()); need.get(cur).add(r[1]); }
+    }
+    let missing = 0;
+    for (const [blk, rules] of need) {
+      const have = suspectDone.get(blk) || new Set();
+      const gap = [...rules].filter((r) => !have.has(r));
+      if (gap.length) { missing += gap.length; console.log(`⚠ ${blk} SUSPECT ${gap.join('/')} 在收口-check.txt 报出，但 R3-verify.suspect_disposition 无做实记录——嫌疑静默交付`); }
+    }
+    if (missing) { console.log(`→ ${missing} 条 SUSPECT 未做实：不得计入 PASS（逐条填 suspect_disposition 再收口）`); fail += missing; }
+  }
+}
 process.exit(fail || badConfirmOrder || stalePre || handRolled || selfSolved || badFigRef || tzOpen || tzMissing || overRounds || unresolved.length ? 1 : 0);

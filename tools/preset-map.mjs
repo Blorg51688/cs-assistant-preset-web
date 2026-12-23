@@ -18,7 +18,7 @@ import { execFileSync } from 'node:child_process'
 
 const require = createRequire(import.meta.url)
 let yaml
-try { yaml = require('js-yaml') } catch { yaml = require(require('path').join(process.env.DSH_ROOT||require('path').join(process.env.HOME||'','.npm-global/lib/node_modules/@deepseek-ai/dsh'),'node_modules','js-yaml')) }
+try { yaml = require('js-yaml') } catch { yaml = require('/home/blorg/.npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/js-yaml') }
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const root = path.resolve(here, '..')

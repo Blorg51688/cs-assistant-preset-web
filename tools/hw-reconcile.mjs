@@ -21,6 +21,7 @@
 //   C12 HARD 漏复核：`answers[].vc=ok` 的题没有同题 `HW-verdict`（「每题必派复核」不能只写在 persona 里）
 //   C13 WARN 预算未核：台账有 `budget=` 却没有「收口: 实际Xm/预算Ym」行；实际超预算却没有「超预算」行
 //   C14 WARN 预算未下沉：台账有 `budget=` 时，每份 HW-task 应有 `budget_time`（否则协调没把它传给工人）
+//   C15 HARD 题号漂移：HW-task.items[].no 不是 HW-job.questions[].no 的子集（收尾取证；派工前由 hw-task-gate 拦截）
 //   豁免：`<run>/交付/`（文件目标成品）、`<run>/debug/`、`<run>/tmp/`（过程产物）整目录不参与图片越权判定。
 //
 // 分线纪律：只读作业线回执与 map；不读资料线任何产物。
@@ -123,6 +124,11 @@ export function reconcile(runDir, { map, mapCheck = true } = {}) {
 
   for (const no of wantNos) if (!taskNos.has(no)) hard.push(`C1 漏派：题 ${no} 没有任何题面包`);
   for (const no of taskNos) if (!answerNos.has(no)) hard.push(`C2 漏答：题 ${no} 没有答案回执`);
+  // C15 题号漂移：HW-task.items[].no 必须是作业包 questions[].no 的子集。
+  // coord persona 写了「no 照抄作业包、不改」，但过去没有机检：Ch5 作业（2026-12-03）coord
+  // 从 stem 首行抓教材原题号 7/15/23… 派工，10 题全做两遍、两次填框，墙钟 30m（预算 15m）。
+  // 本检查在**收尾**只作证据；真正的省时靠派工前自检（见 coord persona 对应硬条）。
+  for (const no of taskNos) if (!wantNos.has(no)) hard.push(`C15 题号漂移：题面包用了作业包里没有的题号 ${no}（应为 ${[...wantNos].join('/')}）——coord 必须从 questions[].no 照抄，不从 stem 首行猜教材号`);
 
   if (!fileMode) {
     const mapTargets = readMap(map);

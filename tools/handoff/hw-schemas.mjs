@@ -104,7 +104,8 @@ export const HW_SCHEMAS = {
       answer: { type: 'path', exists: true, required: true },
       // 图源码（graphviz .dot）：复核要读它判 C 轴（图是否与答案正文一致）并复验语法。
       figure: { type: 'path', exists: true, required: false },
-      // F 轴来源：哪个脚本判过格式（两种目标都跑 hw-lint；文件目标另有 hw-deliver-check）。
+      // F 轴来源：网页与文件目标都在交答案前跑 hw-lint；文件目标的成品形态由协调出件后跑
+      // hw-deliver-check，不在复核包这个时点。
       fmt:    { type: 'enum', values: ['hw-lint', 'hw-deliver-check', '未判'], required: true },
       debug:  { type: 'path', required: false },
     },

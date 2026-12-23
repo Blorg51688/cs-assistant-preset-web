@@ -15,7 +15,7 @@ description: 计科助手预设族「工具裁剪与加载」的操作法（供 
 工具注册表分层：Host(全局) / 预设(`plugins:`) / agent 自身层，`view(scope)` 合并三层。预设 `plugins:` **删不掉** Host 层工具，只能靠 `filters/tool-filter.mjs` 的 DENY/BROWSER 裁；反向，全局已 `disabled` 的特征插件**不显式挂就拿不到**。
 
 判断某家族现在在哪一层——**三源对账**：
-1. `node -e 'console.log(require("~/.dsh/profiles/web/package.json").dsh.profile.bundles)'` 看当前加载的 bundle。
+1. `node -e 'console.log(require("/home/blorg/.dsh/profiles/web/package.json").dsh.profile.bundles)'` 看当前加载的 bundle。
 2. 读对应 bundle 的 patch：`web-app` 把所有 `tool-*` 全局 `disabled:true`；`@local/dsh-standard-2-preset` 的 patch 是 office/mineru 的挂载模板。
 3. 用真实会话工具清单 / `dsh --profile web --dump-config` 复核实际可见。
 

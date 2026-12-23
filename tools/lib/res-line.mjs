@@ -15,6 +15,8 @@
  * 工作区外＝`_external/<名>-<8位哈希>`——同名不同路径不共用槽目录。
  * 第二层保护是槽内 `.origin`（记录产出它的课程目录）：清场只删**同源**槽，指向别处的一律保留；
  * 它管的是分区前写下的历史槽（2026-11-25 真踩过：临时目录同名课程删掉了演练的槽）。
+ * 第三层保护是 `<课程>/_meta/基线资格.json`（上一轮收口写的机械判定）：eligible=false 的成品
+ * 不入基线、直接删；moves=0 时老槽一个不删——残缺/空实测不得顶替可用基线（2026-12-17）。
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -155,12 +157,27 @@ export function keepPartsMarker(courseDir, { keepParts = false, queueId = null }
   return { marker, wrote: true, cards }
 }
 
+/**
+ * 读上一轮收口写的基线资格判定（纯函数）：文件不存在/坏文件＝默认合格（向后兼容历史基线）。
+ * 只有显式 eligible===false 才拒绝——缺文件不误伤旧课程。
+ */
+export function readBaselineEligibility(courseDir) {
+  const p = path.join(courseDir, '_meta', '基线资格.json')
+  try {
+    const d = JSON.parse(fs.readFileSync(p, 'utf8'))
+    return { eligible: d.eligible !== false, reason: String(d.reason ?? ''), source: String(d.source ?? ''), exists: true }
+  } catch { return { eligible: true, reason: '', source: '', exists: false } }
+}
+
 export function planClean(courseDir, { baselineRoot = BASELINE_ROOT, keepParts = false, since = null } = {}) {
   const notes = []
   const moves = []
+  const rejects = []
   const renames = []
   const slotDir = slotDirFor(courseDir, baselineRoot)
   const products = productDirs(courseDir)
+  const eligibility = readBaselineEligibility(courseDir)
+  if (eligibility.exists) notes.push(`基线资格：${eligibility.eligible ? '合格' : '不合格（' + (eligibility.reason || '未说明') + '）'}（source=${eligibility.source || '未知'}）`)
   for (const p of products) {
     const stamp = productStamp(p)
     const name = path.basename(p)
@@ -170,6 +187,12 @@ export function planClean(courseDir, { baselineRoot = BASELINE_ROOT, keepParts =
       src = path.join(courseDir, `复习资料-${stamp}`)
       renames.push({ from: p, to: src })
       notes.push(`旧成品名无戳，按最晚 md mtime 改名为 复习资料-${stamp}`)
+    }
+    if (!eligibility.eligible) {
+      // 残缺/失败实测的成品不入基线：移出课程目录即可（下轮 A4 不能拿它当本轮证据）
+      rejects.push({ from: src, stamp, reason: eligibility.reason || '基线资格不合格' })
+      notes.push(`拒绝入基线 复习资料-${stamp}（${eligibility.reason || '未说明'}）——直接删`)
+      continue
     }
     // moves 的 from 必须是**改名后**的路径：applyClean 先执行 renames 再执行 moves
     moves.push({ from: src, to: path.join(slotDir, `_baseline-${stamp}`), stamp })
@@ -192,6 +215,8 @@ export function planClean(courseDir, { baselineRoot = BASELINE_ROOT, keepParts =
     }
     deletes.push(path.join(courseDir, d))
   }
+  // 被拒入基线的成品也移出课程目录（否则下一轮 A4 把旧成品当本轮证据）；applyClean 先 rename 再删，路径取改名后的
+  for (const r of rejects) deletes.push(r.from)
   const keeps = [path.join(courseDir, '_source')].filter((p) => fs.existsSync(p))
 
   // 旧基线槽：只留本次要写的那一槽，其余删；带 since（队列起点）时，起点之后的槽是
@@ -199,7 +224,8 @@ export function planClean(courseDir, { baselineRoot = BASELINE_ROOT, keepParts =
   const keepSlots = new Set(moves.map((m) => path.basename(m.to)))
   const absCourse = path.resolve(courseDir)
   const oldSlots = []
-  if (fs.existsSync(slotDir)) {
+  // 无合格成品入槽时，老基线是唯一的对照物——一个都不删（用户口径：残缺/空实测不得顶替老基线）。
+  if (moves.length && fs.existsSync(slotDir)) {
     for (const d of fs.readdirSync(slotDir)) {
       if (!d.startsWith('_baseline-') || keepSlots.has(d)) continue
       if (since && d.slice('_baseline-'.length) >= since) continue   // 本队列先前几跑的槽：留
@@ -216,7 +242,7 @@ export function planClean(courseDir, { baselineRoot = BASELINE_ROOT, keepParts =
     }
   }
 
-  return { moves, deletes, keeps, renames, oldSlots, notes, queueId: since ?? null }
+  return { moves, rejects, deletes, keeps, renames, oldSlots, notes, eligibility, queueId: since ?? null }
 }
 
 function copyTree(from, to) {
@@ -241,8 +267,10 @@ function countFiles(dir) {
  * 返回 { baselineSlots:[{dir,files}], deleted:[...], kept:[...], before, after, notes }。
  */
 export function applyClean(courseDir, plan, { dryRun = false } = {}) {
-  const log = { baselineSlots: [], deleted: [], kept: plan.keeps, notes: [...plan.notes] }
+  const log = { baselineSlots: [], deleted: [], rejected: [], kept: plan.keeps, notes: [...plan.notes] }
   const before = countFiles(courseDir)
+  const rejectPaths = new Set((plan.rejects ?? []).map((r) => r.from))
+  const rejectOf = new Map((plan.rejects ?? []).map((r) => [r.from, r]))
 
   for (const r of plan.renames) {
     log.notes.push(`rename ${path.basename(r.from)} → ${path.basename(r.to)}${dryRun ? '（dry-run）' : ''}`)
@@ -267,7 +295,13 @@ export function applyClean(courseDir, plan, { dryRun = false } = {}) {
     if (!dryRun) fs.rmSync(s, { recursive: true, force: true })
   }
   for (const d of plan.deletes) {
-    log.notes.push(`删过程产物 ${path.basename(d)}${dryRun ? '（dry-run）' : ''}`)
+    if (rejectPaths.has(d)) {
+      const r = rejectOf.get(d)
+      log.notes.push(`删拒收成品 ${path.basename(d)}（${r?.reason ?? '基线资格不合格'}）${dryRun ? '（dry-run）' : ''}`)
+      log.rejected.push(r)
+    } else {
+      log.notes.push(`删过程产物 ${path.basename(d)}${dryRun ? '（dry-run）' : ''}`)
+    }
     if (!dryRun) fs.rmSync(d, { recursive: true, force: true })
     log.deleted.push(d)
   }

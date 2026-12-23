@@ -3,7 +3,7 @@
 //   ① pdftoppm 72dpi 出 PPM（1px = 1pt），pdftotext -bbox 出每个词的框；
 //   ② 去掉白底与金色装饰底纹，得到"墨迹"；词框内的墨迹算文字，框外的算图形；
 //   ③ 框外墨迹按 8x8 格聚合，取最大连通团 → 图区 bbox；
-//   ④ 顶部通栏深色带（章节横幅）先切掉；图区太小或近似整页 → 判无图。
+//   ④ 顶部通栏深色带（章节横幅）先切掉；图区太小可判无图；近似整页时返回标志供采集分流。
 //   ⑤ 用 pdftoppm 的 -x/-y/-W/-H 直接按 bbox 出 150dpi 图，无需二次缩放。
 // 用法：
 //   node tools/pdf-figure.mjs --pdf <课件.pdf> --pages 4,8,17-20 --out <目录> [--dpi 150] [--audit] [--split [--no-merge]]
@@ -225,11 +225,11 @@ function analyze(fn, words) {
     const bx = Math.max(0, x0 - PAD), by = Math.max(tby + 4, Math.max(top, y0 - PAD))
     bb = { x: Math.round(bx), y: Math.round(by), w: Math.round(Math.min(w - bx, (x1 - x0 + 1) + 2 * PAD)), h: Math.round(Math.min(bottom - by, (y1 - y0 + 1) + 2 * PAD)) }
   }
-  // bbox 基本等于整页 → 多半是扫描页/整页照片：可用但需人工确认
+  // bbox 基本等于整页 → 标 fullpage。紧框和拒收按采集 persona「裁图轮」。
   const fullpage = !!bb && bb.w > 0.9 * w && bb.h > 0.9 * h
   // 近整页＝框通栏或图外墨迹过半。这种框在缩略图里读不清节点，硬切只会换来
   // 「看一眼→手画收紧→再看」的循环（实测一区 280 次手画 crop / 165min）。
-  // 只是标记，不改变出图：采集员据此改走「--split 取最小区域」或「整页照片按无图记」。
+  // 只是标记，不改变出图：采集员据此改走「--split --no-merge 取最小区域」或「整页照片按无图记」。
   const nearpage = !!bb && (bb.w > 0.85 * w || graphic >= 0.5)
   return { graphic: +graphic.toFixed(2), bbox: bb, fullpage, nearpage, w, content: { top, bottom } }
 }

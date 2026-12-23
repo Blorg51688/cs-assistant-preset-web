@@ -2,6 +2,10 @@
 // 作业线「答案形态」校验器（F 轴，debug-free）：判一份或一目录答案文件能不能进作答框。
 // 用法：node tools/hw-lint.mjs <文件|目录...> [--type 选择|判断|填空|简答|计算|编程] [--no 题号]
 // 退出码：HARD>0 → 1（不可交付）；只有 WARN → 0。
+// 目标范围：网页与文件目标都在交答案前跑（判的是答案源文件）；文件目标的成品形态另由
+// hw-deliver-check 在出件后判。形态由**题面**声明、不由目标决定：题面明写报告/附码（含「代码附在
+// 报告末尾」）时加 `--shape 报告`——放行 Markdown 与简答行数上限（R6/R7），题号、内部任务号、
+// 元注释等其余规则照判；默认 `--shape 文本` 保持入框纯文本口径。
 //
 // 规则一览（编号唯一，新增只追加；本头注是唯一真相——persona 与文档不枚举条数）：
 //   R1 HARD 首行缺题号前缀
@@ -9,8 +13,8 @@
 //   R3 HARD 内部任务号（T<数字>/Q<数字>）当题号或出现在行首
 //   R4 HARD 双题号（首行一个题号后面紧接另一个题号）
 //   R5 HARD 元注释/旁注（说明：/注：/变形：/提示：/口径：…）
-//   R6 HARD Markdown 语法（标题/列表/表格/围栏/加粗/行内代码）——编程题豁免标题与列表
-//   R7 HARD 简答超过 3 行（只在 `--type 简答` 时判）
+//   R6 HARD Markdown 语法（标题/列表/表格/围栏/加粗/行内代码）——编程题豁免标题与列表；`--shape 报告` 整条豁免
+//   R7 HARD 简答超过 3 行（只在 `--type 简答` 且 `--shape 文本` 时判）
 //   R8 WARN 一文件疑似多题（≥2 行以**不同**题号开头；多步答案的 1./2./3. 不误报）
 //   R9 WARN 全角 ASCII 字符与上下标字符（易错位/粘错）
 //
@@ -41,7 +45,8 @@ function extractNo(head) {
   return { no: m[1] + (m[2] ? `(${m[2]})` : ''), len: m[0].length };
 }
 
-function lintFile(file, { type, no }) {
+function lintFile(file, { type, no, shape }) {
+  const isReport = shape === '报告';
   const hard = [];
   const warn = [];
   const raw = readFileSync(file, 'utf8');
@@ -68,8 +73,8 @@ function lintFile(file, { type, no }) {
   // R5 元注释
   lines.forEach((l, i) => { if (NOTE_RE.test(l)) hard.push(`R5 第 ${i + 1} 行是元注释/旁注：「${l.trim().slice(0, 30)}」`); });
 
-  // R6 Markdown
-  lines.forEach((l, i) => {
+  // R6 Markdown（报告形态按题面要求放行 Markdown）
+  if (!isReport) lines.forEach((l, i) => {
     if (!isCode && /^\s*#{1,6}\s+/.test(l)) hard.push(`R6 第 ${i + 1} 行是 Markdown 标题`);
     if (!isCode && /^\s*[-*]\s+/.test(l)) hard.push(`R6 第 ${i + 1} 行是 Markdown 列表`);
     if (/^\s*```/.test(l)) hard.push(`R6 第 ${i + 1} 行是代码围栏`);
@@ -78,8 +83,8 @@ function lintFile(file, { type, no }) {
     if (/`[^`\n]+`/.test(l)) hard.push(`R6 第 ${i + 1} 行用了行内代码`);
   });
 
-  // R7 简答行数
-  if (type === '简答' && nonEmpty.length > 3) hard.push(`R7 简答 ${nonEmpty.length} 行 > 3`);
+  // R7 简答行数（报告形态不按入框纯文本计行）
+  if (!isReport && type === '简答' && nonEmpty.length > 3) hard.push(`R7 简答 ${nonEmpty.length} 行 > 3`);
 
   // R8 疑似一文件多题：只在「题号互不相同」时报（多步答案 1./2./3. 是步骤号，不是题号）
   const headNos = nonEmpty.map((l) => normNo((l.match(QNO_ANY) || [])[1] || '')).filter(Boolean);
@@ -114,10 +119,11 @@ const opts = {};
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === '--type') opts.type = argv[++i];
   else if (argv[i] === '--no') opts.no = argv[++i];
+  else if (argv[i] === '--shape') opts.shape = argv[++i];
   else paths.push(argv[i]);
 }
 if (!paths.length) {
-  console.error('用法: node tools/hw-lint.mjs <文件|目录...> [--type <型>] [--no <题号>]');
+  console.error('用法: node tools/hw-lint.mjs <文件|目录...> [--type <型>] [--no <题号>] [--shape 文本|报告]');
   process.exit(2);
 }
 

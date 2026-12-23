@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // 采集流对账（确定性，无 debug 依赖）：把「只在 persona 里写着的自检」变成可跑的命令。
 //
-// 三个入口：
+// 四个入口：
 //   node tools/collect-audit.mjs <课程目录>                             # 收口四轴（协调收口 / 收工评估）
 //   node tools/collect-audit.mjs <课程目录> --text <区>                  # 文本轮自检（采集员细采收尾）
-//   node tools/collect-audit.mjs <课程目录> --crop <区> --receipt <F5>   # 裁图轮自检（采集员裁图收尾）
+//   node tools/collect-audit.mjs <课程目录> --crop <区> --receipt <F5>   # 裁图轮自检（采集员裁图收尾，含⑥图质一致性）
+//   node tools/collect-audit.mjs <课程目录> --block B2                 # 块级图账自检（统合写块时，④未入选图号闭环）
 //
 // 为什么是工具而不是 persona 里的 awk 一行：
 //   · 判据散成三条 shell 单行时，改一处口径就要在三处对（下洗审计 P0：判据/校验器两侧口径不一致）；
@@ -17,10 +18,10 @@
 //   ② 图号（HARD）：每条 `[图]` 行都有 `图号=`，且全课不重。
 //   ③ 登记对账（HARD）：卡里 `文件=FIG-…` ⟺ 该区 `_parts/<区>/` 真有这个 PNG（双向）。
 //      未入选的图合法地「无 文件=、无 PNG」——不算错；只抓「说了有却没有」「切了却没登记」。
-//   ④ 入选落地（WARN，新轴先校准）：`_meta/入选图-<块>.md` 每行的成品名在成品里存在，
+//   ④ 入选落地（全量 WARN / --block FAIL）：`_meta/入选图-<块>.md` 每行的成品名在成品里存在且正文以图片语法引用，
 //      或 `_meta/溯源与缺口-<块>.md` 提到该图号（＝写了没落地的理由）。
 //
-// 退出码：①②③ 任一不过 → 1；只有 ④ 不过 → 0（WARN）。`_parts/` 不存在（清场后收工）→ 0 并明说跳过。
+// 退出码：①②③ 任一不过 → 1；全量模式只有 ④ 不过 → 0（WARN）；**--block 模式 ④ 不过 → 1**（块级自检严于全量）；`_parts/` 不存在（清场后收工）→ 0 并明说跳过。
 import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
@@ -30,10 +31,11 @@ const argv = process.argv.slice(2);
 const opt = (name) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
 const course = argv[0];
 if (!course || course.startsWith('--')) {
-  console.error('用法: node tools/collect-audit.mjs <课程目录> [--text <区>] [--crop <区> --receipt <F5路径>] [--json]');
+  console.error('用法: node tools/collect-audit.mjs <课程目录> [--text <区>] [--crop <区> --receipt <F5路径>] [--block B2] [--sessions-dir <会话根>] [--json]');
   process.exit(2);
 }
 const jsonOut = argv.includes('--json');
+const courseAbs = path.resolve(course);
 const partsDir = path.join(course, '_parts');
 const metaDir = path.join(course, '_meta');
 const handoffDir = path.join(metaDir, 'handoff');
@@ -61,9 +63,37 @@ function scanCards(regions) {
         if (!FIG_LINE.test(ln)) return;
         const id = (ln.match(FIG_ID) || [])[1];
         const file = (ln.match(FIG_FILE) || [])[1];
-        out.push({ region, file: name, line: i + 1, text: ln, id, fileRef: file });
+        // 图质/图病要随行带出：⑥ 判「声明与事实矛盾」用（2026-12-08）
+        const quality = (ln.match(/图质\s*=\s*([好可用差]+)/) || [])[1];
+        // 图病是四维拼接串（`边:…·残:…·标:…·清:…`），**不能按第一个 · 截断**——那样永远只读到「边」
+        // （2026-12-09 审计 P1-3 的同款副本：`边:净·残:有:正文段…` 的必差项根本没被看到）。
+        // 截到「·注=」/「|」/行尾为止，四维全带出。
+        const illness = (ln.match(/图病\s*=\s*(.*?)(?:·\s*注\s*=|·\s*bbox|(?:\s*\|\s*)|\s*$)/) || [])[1];
+        out.push({ region, file: name, line: i + 1, text: ln, id, fileRef: file, quality, illness });
       });
     }
+  }
+  return out;
+}
+
+/** ⑥ 图质声明与图病矛盾（全量收口 + 裁图轮自检共用，2026-12-19 下沉）。
+ *  必差项＝边:切（非装饰）/标:缺/清:糊/压内容的正文段·色块·答案·公式残段；
+ *  装饰残（标题条/横幅/底纹/白边）不降档。图质=好 同样受判。 */
+function qualityContradictions(figs) {
+  const out = [];
+  for (const f of figs) {
+    const q = String(f.quality ?? '');
+    const ill = String(f.illness ?? '');
+    if (!q || !ill || q === '差') continue;
+    const cutMatches = [...ill.matchAll(/边:切:[^·|]*/g)];
+    // 无任何 `边:切:<对象>` 括注（格式残缺）＝判不出切的对象 → 按必差处理（fail-closed；
+    // 旧写法 every([])＝true 会把「边:切」裸形放行，与注释宣称相反——2026-12-19 修）。
+    const cutDeco = cutMatches.length > 0 && cutMatches.every((m) => /装饰|横幅|标题残片|白边|底纹/.test(m[0]));
+    const hasCut = /边:切/.test(ill);
+    const hasBodyCut = hasCut && !cutDeco;
+    const deWord = hasBodyCut || /标:缺/.test(ill) || /清:糊/.test(ill);
+    const deadResidue = /残:有:\s*(正文段|色块|答案文本|公式残段)/.test(ill);
+    if (deWord || deadResidue) out.push(`⑥ ${f.region}/${f.id || f.fileRef} (${f.file}) 标「图质=${q}」但图病记了必差项「${ill.slice(0, 40)}…」——切/缺标注/关键值糊/压内容残段必须标差（装饰残不降档）`);
   }
   return out;
 }
@@ -107,7 +137,7 @@ function selectionRows(block) {
   let head = null;
   const rows = [];
   for (const ln of lines) {
-    if (!/^\s*\|/.test(ln)) { if (rows.length) break; else continue; }
+    if (!/^\s*\|/.test(ln)) { if (head) break; else continue; } // 表头已定后遇非表行＝首表结束；否则空行后会接着吞下一张表（划掉记录）
     const cells = ln.split('|').map((s) => s.trim());
     const raw = cells.slice(1, -1);
     const body = raw.map(plainCell);
@@ -128,6 +158,37 @@ const productDirOf = () => {
   const dirs = listDir(course).filter((e) => /^复习资料/.test(e) && fs.statSync(path.join(course, e)).isDirectory());
   return dirs.length === 1 ? path.join(course, dirs[0]) : null;
 };
+
+/** ④ 入选落地（全量收口 + 块级自检共用）：每张入选表行要么成品名落地，要么溯源写了该图号理由。 */
+function selectionGaps(blockList) {
+  const prod = productDirOf();
+  const warns = [];
+  if (blockList.length && !prod) warns.push('有入选图但找不到唯一的 复习资料*/ 目录，④ 未裁');
+  // 正文全文（用于「成品名必须以图片语法出现在正文」——只查盘上有文件是半个口径，2026-12-20 审计 P1）
+  const prodMd = prod ? listDir(prod).filter((f) => f.endsWith('.md')).map((f) => read(path.join(prod, f))).join('\n') : '';
+  const seenNames = new Map();
+  for (const blk of blockList) {
+    const sel = selectionRows(blk);
+    if (!sel.exists) { warns.push(`④ 入选图-${blk}.md 不存在——图账未交（块级自检不得当通过）`); continue; }
+    if (!sel.headFound) { warns.push(`④ 入选图-${blk}.md 没有可解析的表格（需含 图号 / 成品名 表头）`); continue; }
+    const gapsText = read(path.join(metaDir, `溯源与缺口-${blk}.md`));
+    for (const row of sel.rows) {
+      const name = String(row.product || '').replace(/^\.\//, '');
+      const landed = prod && name && fs.existsSync(path.join(prod, name));
+      const explained = row.id && gapsText.includes(row.id);
+      if (!landed && !explained) warns.push(`④ ${blk} 入选图 ${row.id || '(无图号)'} 未落地也没写理由（成品名 ${name || '空'}）`);
+      if (landed && prodMd) {
+        // 成品名必须出现在图片语法里：`](figures/…)` 或裸名时也认 `](figures/<name>)`
+        const refs = name.includes('/') ? [name] : [`figures/${name}`, name];
+        if (!refs.some((r) => prodMd.includes(`](${r})`) || prodMd.includes(`](${r} "`) )) {
+          warns.push(`④ ${blk} 候选图 ${row.id || '(无图号)'} 成品名 ${name} 盘上有文件，但正文未以图片语法引用（应 \`![图注](${name})\`）——图账落地≠贴进正文`);
+        }
+      }
+      if (name) { const b = path.basename(name); seenNames.set(b, [...(seenNames.get(b) ?? []), `${blk}:${row.id || '?'}`]); }
+    }
+  }
+  return { warns, seenNames };
+}
 
 // ── 模式：文本轮自检 ──
 const textRegion = opt('--text');
@@ -177,21 +238,30 @@ if (cropRegion) {
     } catch (e) { if (e instanceof SyntaxError) { fails.push('派单回执不是可解析 JSON'); } else { throw e; } }
   }
   const figs = scanCards([cropRegion]);
+  // 计数口径：cropped＝实际落盘登记的图；failed＝按 persona 合法退路记「无图」的派单图。
+  let delivered = 0, rejected = 0;
   for (const id of want) {
     const hit = figs.find((f) => f.id === id);
     if (!hit) { fails.push(`派单要求 ${id}，但本区卡里没有这个 图号`); continue; }
-    if (!hit.fileRef) fails.push(`${id} 没有 文件=（没裁或被裁后忘了回填）`);
+    // 合法退路（persona「整页框是硬停」末句）：--split --no-merge 后仍取不到紧框时，采集按
+    // 「无图：p<页> · <原因> · <一句话理由>」记一条不受交付的图；这类派单不要求 文件=/bbox/图质，
+    // 也不得因工具原样返回的 nearpage/fullpage=true 再判一次（那正是走退路的原因）。
+    if (!hit.fileRef && /无图\s*[：:]\s*p\d+[^\n]{6,}/i.test(hit.text)) { rejected++; continue; }
+    const before = fails.length;
+    if (!hit.fileRef) fails.push(`${id} 没有 文件=（没裁或被裁后忘了回填；取不到紧框请按「无图：p<页> · 原因 · 理由」记退路）`);
     else if (!fs.existsSync(path.join(partsDir, cropRegion, hit.fileRef))) fails.push(`${id} 登记了 ${hit.fileRef} 但盘上没有`);
     // bbox 必须照抄工具 JSON（pt/in）：手画的框没有源，写不出合法 bbox——
     // 这条把「看一眼→手画→再看」的循环钉住（实测一区 280 次手画、单图看 56 次）。
     if (hit.fileRef && !/\bbbox\b[^\n]*?[\d.]+[^\d\n]+[\d.]+[^\d\n]+[\d.]+[^\d\n]+[\d.]+[^\n]*?\b(pt|in)\b/i.test(hit.text)) fails.push(`${id} 缺 bbox=（须照抄 pdf-figure/ppt-crop 的 JSON 原值；手画框没有源）`);
     if (!/图质\s*=\s*(好|可用|差)/.test(hit.text)) fails.push(`${id} 缺 图质=好|可用|差`);
-    if (!/图病\s*=/.test(hit.text)) fails.push(`${id} 缺 图病=`); 
+    if (!/图病\s*=/.test(hit.text)) fails.push(`${id} 缺 图病=`);
+    // ⑥ 下沉：谁写卡谁当场自检（2026-12-19 两课实测：图质=可用+边:切/压内容残段，
+    // 旧 --crop 模式看不见，漏到协调收口才补采+更正唤醒，形成 26/33min 静默）。
+    for (const msg of qualityContradictions([hit])) fails.push(msg);
     // 整页回退框（机械判，不靠复核抽样）。判据分三层，**只有第 1 层进退码**：
     //  ① 卡上 nearpage/fullpage=true → FAIL。这是**规则**（工具原样返回该字段，与分辨率/课件样式无关）。
-    //  ② 卡上没有该字段 → WARN「缺 nearpage 字段，整页无从机械判」。存量卡 300+ 张全无此字段
-    //     （计网130/人导149/演练20，实测 0 命中），静默走形状兜底＝把「没查」装成「查过」。
-    //  ③ bbox 形状像页画布 → **INFO**，不进退码。形状是本样本的形状指纹：6 种形态实测 2 漏 1 误
+    //  ② 卡上两个字段均未记 → WARN「缺 nearpage/fullpage 字段」，不走形状判定。
+    //  ③ 至少有一个字段、无 true 且 bbox 形状像页画布 → **INFO**，不进退码。6 种形态实测 2 漏 1 误
     //     （竖版整页、偏 12pt 的整页都漏；近通栏细条被误杀），当判据就是过拟合，只当提示。
     // 2026-11-26 数图 13 张整页框标「可用」全过关（复核抽样 1/22 对全区同因缺陷天然漏检），由来见 cs-lessons L194。
     const isLegacyShape = (() => {
@@ -201,19 +271,25 @@ if (cropRegion) {
       return (x <= 8 && h > 0 && w / h >= 1.2) ? { x, w, h } : null;
     })();
     if (/\bnearpage\s*[:=]\s*true\b/i.test(hit.text) || /\bfullpage\s*[:=]\s*true\b/i.test(hit.text)) {
-      fails.push(`${id} 卡记 nearpage/fullpage=true（整页框）——必须先 --split 取紧框，不得标「可用」放行`);
+      // 2026-12-14（审计 P0）：整页框的真禁令是「**不许标好或可用**」，不是「一律不许登记」——
+      // 结构考点（树/状态空间/与或图/博弈树/互连网络）取不到紧框时，采集按 persona「结构考点必先
+      // 整页回退一次」渲整页、登记 `图质=差` 是**合法交付**（同轮 B2 用这条救回 7 张）。旧写法把这条
+      // 合法路径也判死，等于新规与旧闸互斥；这里只拦「整页框却标 好/可用」。
+      const q = (hit.text.match(/图质\s*=\s*(好|可用|差)/) || [])[1]
+      if (q !== '差') fails.push(`${id} 卡记 nearpage/fullpage=true（整页框）却标「图质=${q ?? '缺'}」——整页框不得标好或可用：先 --split --no-merge 取紧框，取不到就标 图质=差 走整页回退交付，或按「无图」记退路`)
     } else if (!/\bnearpage\s*[:=]|\bfullpage\s*[:=]/i.test(hit.text)) {
-      warns.push(`${id} 缺 nearpage/fullpage 字段——整页与否无从机械判（旧卡走形状兜底＝没查过，须补照抄工具 JSON）`);
+      warns.push(`${id} 缺 nearpage/fullpage 字段——整页与否无从机械判；工具给标志时请照抄 JSON，复查实图`);
     } else if (isLegacyShape) {
       infos.push(`${id} bbox 形状接近页画布（x=${isLegacyShape.x}, w=${isLegacyShape.w}, h=${isLegacyShape.h}）——请人工确认是否整页；形状判据不可靠（竖版/偏移会漏，细条会误）`);
     }
+    if (fails.length === before && hit.fileRef) delivered++;
   }
   // 双向：本区切出来的 PNG 必须在卡里登记（切了没登记＝统合按页号猜名）
   const registered = new Set(figs.map((f) => f.fileRef).filter(Boolean));
   for (const png of figsOf(cropRegion)) if (!registered.has(png)) fails.push(`${png} 切了但没有任何卡的 文件= 登记它`);
-  if (jsonOut) console.log(JSON.stringify({ mode: 'crop', region: cropRegion, requested: want.length, cropped: want.length - fails.length, fails, warns, infos }, null, 2));
+  if (jsonOut) console.log(JSON.stringify({ mode: 'crop', region: cropRegion, requested: want.length, cropped: delivered, failed: rejected, fails, warns, infos }, null, 2));
   else {
-    console.log(`裁图轮自检 区=${cropRegion}｜派单 ${want.length} 张｜本区 PNG ${figsOf(cropRegion).length} 个`);
+    console.log(`裁图轮自检 区=${cropRegion}｜派单 ${want.length} 张｜已裁 ${delivered}｜无图/拒收 ${rejected}｜本区 PNG ${figsOf(cropRegion).length} 个`);
     for (const f of fails) console.log(`  FAIL ${f}`);
     for (const w of warns) console.log(`  WARN ${w}`);
     for (const i of infos) console.log(`  INFO ${i}`);
@@ -222,6 +298,24 @@ if (cropRegion) {
 }
 
 // ── 模式：收口四轴 ──
+// 块级图账自检（统合写块时用，2026-12-19）：只查本块 ④，不扫全课其它块的在制品。
+// 用法：node tools/collect-audit.mjs <课程目录> --block B2
+// 全量模式把 ④ 记 WARN（协调收口容错）；块级自检把 ④ 当 FAIL（谁写谁当场修，别留到协调更正唤醒）。
+const blockOpt = opt('--block');
+if (blockOpt) {
+  const blkNum = String(blockOpt).replace(/^B/, '');
+  if (!/^\d+$/.test(blkNum)) { console.error('--block 需形如 B2（或 2）'); process.exit(2); }
+  const blkName = `B${Number(blkNum)}`;
+  const { warns: bw } = selectionGaps([blkName]);
+  if (jsonOut) console.log(JSON.stringify({ mode: 'block', block: blkName, warns: bw }, null, 2));
+  else {
+    console.log(`块级图账自检 ${blkName}｜④ ${bw.length} 条`);
+    for (const w of bw) console.log(`  FAIL ${w}`);
+    if (!bw.length) console.log('  ✓ 入选图落地/溯源图号闭环');
+  }
+  process.exit(bw.length ? 1 : 0);
+}
+
 const fails = [];
 const warns = [];
 if (!fs.existsSync(partsDir)) {
@@ -286,25 +380,13 @@ for (const r of regions) {
   if (!near) fails.push(`⑤ ${r} 概览缺「可读性」分档（按文件给 good|fair|unusable，写「见回执」不算）`);
 }
 
-// ④ 入选落地（WARN）
-const prod = productDirOf();
+// ⑥ 图质声明与图病矛盾（FAIL）：与裁图轮自检共用 qualityContradictions，谁写卡谁自检。
+for (const msg of qualityContradictions(figs)) fails.push(msg);
+
+// ④ 入选落地（WARN）：与块级自检共用 selectionGaps（2026-12-19 抽取）。
 const blocks = listDir(metaDir).filter((f) => /^入选图-.+\.md$/.test(f)).map((f) => f.replace(/^入选图-/, '').replace(/\.md$/, ''));
-if (blocks.length && !prod) warns.push('有入选图但找不到唯一的 复习资料*/ 目录，④ 未裁');
-const seenNames = new Map();
-for (const blk of blocks) {
-  const sel = selectionRows(blk);
-  if (!sel.exists) continue;
-  // 空表（只有表头、零行）＝本块没选图，合法；只有「连表头都没有」才算没交表。
-  if (!sel.headFound) { warns.push(`④ 入选图-${blk}.md 没有可解析的表格（需含 图号 / 成品名 表头）`); continue; }
-  const gapsText = read(path.join(metaDir, `溯源与缺口-${blk}.md`));
-  for (const row of sel.rows) {
-    const name = String(row.product || '').replace(/^\.\//, '');
-    const landed = prod && name && fs.existsSync(path.join(prod, name));
-    const explained = row.id && gapsText.includes(row.id);
-    if (!landed && !explained) warns.push(`④ ${blk} 入选图 ${row.id || '(无图号)'} 未落地也没写理由（成品名 ${name || '空'}）`);
-    if (name) { const b = path.basename(name); seenNames.set(b, [...(seenNames.get(b) ?? []), `${blk}:${row.id || '?'}`]); }
-  }
-}
+const { warns: selWarns, seenNames } = selectionGaps(blocks);
+warns.push(...selWarns);
 
 // ④b 跨块成品名重复（WARN，新判据先校准）：成品名带区号后应全局唯一；
 // 不带区号时 k 是块内序号，跨块同页必撞（实测 p28/p48 两组，各花 1 条长消息 + 1 次改名）。
@@ -322,6 +404,8 @@ for (const [name, owners] of seenNames) if (owners.length > 1) warns.push(`④b 
 // 父目录是 SIM 目录、不是工作区 → ④c 直接 SKIP，而 SKIP 在演练里正是最需要它的时候。
 // 做法：从课程目录逐层上溯，取第一个**真能解析出会话目录**的祖先（最多 4 层）。
 const sessionsDir = (() => {
+  const forced = opt('--sessions-dir');
+  if (forced) return forced;
   const tools = path.dirname(fileURLToPath(import.meta.url));
   const probe = (ws) => {
     try {
@@ -353,12 +437,17 @@ const collectorOf = (region) => {
   for (const id of listDir(sessionsDir)) {
     const f = path.join(sessionsDir, id, 'session.v4.jsonl.zstd');
     if (!fs.existsSync(f)) continue;
-    if (Math.abs(fs.statSync(f).mtimeMs - want) > 3 * 3600 * 1000) continue;  // 便宜的前置过滤
+    // 前置过滤只要求「最后写不早于回执」：会话若 >3h 后被补采唤醒，mtime 会被推到窗口外，
+    // 拿 mtime 与 created_at 做 ±3h 比较会把初界回执的 ④c 直接判 SKIP（2026-12-20 审计 P2-7）。
+    if (fs.statSync(f).mtimeMs < want - 5 * 60 * 1000) continue;
     let one = '';
     try { one = execSync(`zstd -dc ${JSON.stringify(f)}`, { maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'ignore'] }).toString(); } catch { continue; }
     let hdr = {};
     try { hdr = JSON.parse(one.split('\n')[0]); } catch { continue; }
     if (hdr.agentPreset !== 'cs-res-collect') continue;
+    // 只数本课程的会话：会话根是整工作区，别的课的采集员也 emit 过 collect-to-coord-R1.json
+    // （2026-12-20 实测：拿第一课的 R1 会话去比第二课回执 → 差 67.6min、误报 SKIP）。
+    if (!one.includes(courseAbs)) continue;
     let pt = 0, rp = 0, emitAt = NaN;
     for (const l of one.split('\n')) {
       let o; try { o = JSON.parse(l); } catch { continue; }
@@ -370,9 +459,14 @@ const collectorOf = (region) => {
         else if (d.name === 'bash' && a.includes('pdftotext')) pt += 1;
         // emit 既可能是顶层 `tool/call bash`，也可能是 PTC 程序内的 `ptc-dispatch bash`
         // （采集员挂 PTC 后一律走后者——只认前者会永远取不到时刻，判据静默失效）。
+        // 实测（2026-12-20 数据库原理）：采集员 emit 的是 `collect-to-coord-R1-初界.json`，
+        // 协调随后复制成规范名 `collect-to-coord-R1.json`（created_at 不变）。只认规范名锚不到人。
         if ((t === 'tool/call' || t === 'tool/ptc-dispatch') && d.name === 'bash'
-            && a.includes('emit') && a.includes(`collect-to-coord-${region}.json`)) {
-          if (Number.isFinite(o.time)) emitAt = o.time;
+            && a.includes('emit')
+            && new RegExp(`collect-to-coord-${region}(?:-(?:初界|补采))?\\.json`).test(a)) {
+          // 取**离回执时刻最近**的那次 emit，不取最后一次：同一区补采会再 emit（`-补采`）把时刻覆盖，
+          // 取最后一次会把 初界 回执锚到补采时刻 → 50.9min 假 SKIP（2026-12-20 数据库原理实测）。
+          if (Number.isFinite(o.time) && (!Number.isFinite(emitAt) || Math.abs(o.time - want) < Math.abs(emitAt - want))) emitAt = o.time;
         }
       }
     }

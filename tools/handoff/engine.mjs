@@ -4,10 +4,10 @@ import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, rea
 import { basename, dirname, join } from 'node:path';
 import { SCHEMAS as RES_SCHEMAS, BANNED_TOKENS, SOFT_BANNED_TOKENS } from './schemas.mjs';
 import { HW_SCHEMAS } from './hw-schemas.mjs';
+import { OB_SCHEMAS } from './ob-schemas.mjs';
 
-// 两线判据物理分离：引擎共用，规格各自成文件。HW-* 只来自 hw-schemas.mjs，
-// 资料线 kind 只来自 schemas.mjs；任一侧改动都不牵连另一侧。
-const SCHEMAS = { ...RES_SCHEMAS, ...HW_SCHEMAS };
+// 各线共用引擎，分别定义回执字段。
+const SCHEMAS = { ...RES_SCHEMAS, ...HW_SCHEMAS, ...OB_SCHEMAS };
 
 const RANGE_RE = /^(?:无|none|p?[0-9]+(?:\s*[-–~至]\s*p?[0-9]+)?)$/i;
 const ID_MAX = 40;
@@ -50,7 +50,7 @@ function isNoneOnly(v) {
 }
 
 // 校验单个值；返回布尔，违规压入 violations（带字段路径）
-function checkValue(spec, v, pathStr, violations) {
+function checkValue(spec, v, pathStr, violations, { strict = false, parent = {} } = {}) {
   const fail = (msg) => { violations.push(`${pathStr}: ${msg}`); return false; };
   switch (spec.type) {
     case 'id':
@@ -78,7 +78,8 @@ function checkValue(spec, v, pathStr, violations) {
       else if (v.length > (spec.max ?? 4000)) return fail(`超长 ${v.length}>${spec.max}`);
       break;
     case 'path':
-      if (!isStr(v) || v.length < 1 || !noNL(v)) return fail(`期望**单个路径串**（形如 "/abs/目录或文件"）；若是一组路径请用 paths 字段`);
+      // 空白串（'' / '  '）不算路径：可选字段写成空白＝既没给路径又没省略，下游会当「已启用调试」却写不进目录。
+      if (!isStr(v) || v.trim().length < 1 || !noNL(v)) return fail(`期望**单个路径串**（形如 "/abs/目录或文件"）；若是一组路径请用 paths 字段`);
       else if (spec.exists && !existsSync(resolveRenamedPath(v))) return fail(`路径不存在: ${v}`);
       break;
     case 'paths':
@@ -112,6 +113,10 @@ function checkValue(spec, v, pathStr, violations) {
     case 'bool':
       if (typeof v !== 'boolean') return fail('期望布尔');
       break;
+    case 'map':
+      // 自由键值对象（术语表这类「键＝值」映射）：只判它是个普通对象，不逐键校验。
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return fail('期望键值对象（{名: 含义}）');
+      break;
     case 'rows':
       if (!Array.isArray(v)) {
         const keys = Object.keys(spec.row ?? {}).join(' / ');
@@ -119,10 +124,14 @@ function checkValue(spec, v, pathStr, violations) {
         return fail(`期望**数组行**（形如 [ {"${(Object.keys(spec.row ?? {})[0] ?? 'k')}": …} ]，每行字段 ${keys}，必填 ${req}；收到 ${typeof v}）`);
       }
       else if (v.length < (spec.min ?? 0)) return fail(`行数不足(需>=${spec.min ?? 0}，收到 ${v.length})`);
-      else v.forEach((row, i) => checkRow(spec.row, row, `${pathStr}[${i}]`, violations));
+      v.forEach((row, i) => checkRow(spec.row, row, `${pathStr}[${i}]`, violations, { strict, parent: v }));
+      if (spec.cover) {
+        const missing = spec.row[spec.cover].values.filter(value => !v.some(row => row?.[spec.cover] === value));
+        if (missing.length) return fail('缺少维度 ' + missing.join('、'));
+      }
       break;
     default:
-      return fail(`未知类型 ${spec.type}`);
+      return fail(`引擎未实现该字段类型 "${spec.type}"（可用：${SUPPORTED_TYPES.join('/')}）。这是 schema 声明与引擎实现脱节，属维护缺陷，不是你的填写问题——别改数据重试，报给开发。`);
   }
   // 非 content 的字符串字段做指令防火墙；content 且 softBan 的字段只挡“定输出格式”的多嘴
   if (!spec.content) {
@@ -135,13 +144,20 @@ function checkValue(spec, v, pathStr, violations) {
   return true;
 }
 
-function checkRow(rowSpec, row, pathStr, violations) {
+function checkRow(rowSpec, row, pathStr, violations, { strict = false, parent = {} } = {}) {
   if (typeof row !== 'object' || row === null || Array.isArray(row)) { violations.push(`${pathStr}: 期望对象行`); return; }
   for (const k of Object.keys(row)) if (!(k in rowSpec)) violations.push(`${pathStr}.${k}: 多余字段(该行不允许)`);
   for (const [k, spec] of Object.entries(rowSpec)) {
-    if (row[k] === undefined) { if (spec.required) violations.push(`${pathStr}.${k}: 必填缺失`); continue; }
-    checkValue(spec, row[k], `${pathStr}.${k}`, violations);
-    if (spec.required && typeof row[k] === 'string' && !row[k].trim()) violations.push(`${pathStr}.${k}: 必填但为空`);
+    // 与顶层 effRequired 同一口径（2026-12-20 审计 P1：嵌套 requiredOnEmit 原先不执行，
+    // plan_verify.receipt 显示必填、emit 却放行，到 checkPlan 才红）。requiredWhen 也在此生效。
+    const eff = spec.required === true || (strict && spec.requiredOnEmit === true) ||
+      (strict && spec.requiredWhen !== undefined && parent[spec.requiredWhen.field] === spec.requiredWhen.equals);
+    if (row[k] === undefined) { if (eff) violations.push(`${pathStr}.${k}: 必填缺失`); continue; }
+    checkValue(spec, row[k], `${pathStr}.${k}`, violations, { strict, parent: row });
+    if (eff && typeof row[k] === 'string' && !row[k].trim()) violations.push(`${pathStr}.${k}: 必填但为空`);
+    if (spec.row && Array.isArray(row[k])) {
+      row[k].forEach((sub, i) => checkRow(spec.row, sub, `${pathStr}.${k}[${i}]`, violations, { strict, parent: row[k] }));
+    }
   }
 }
 
@@ -155,6 +171,12 @@ function checkRow(rowSpec, row, pathStr, violations) {
 // 2026-11-24：F4-verify 的 phase 与 product_sha（预审轮）改为必填 → 2。
 // 2026-11-24：R-grade 加 dims（requiredOnEmit）→ 3。
 export const SCHEMA_VERSION = 3;
+
+// checkValue 支持的字段类型（与下方 switch 的 case 一一对应）。
+// 加新 type 必须同时加进这里：下面 default 分支会拿它对账——声明了却没实现会明确报「引擎未实现」，
+// 而不是让上层看到含糊的「未知类型」然后盲试（2026-12-20：plan_verify.items 声明 number 未实现，
+// 规划侧连试 8 次才凑对，白烧 9 分钟）。
+export const SUPPORTED_TYPES = ['id', 'int', 'range', 'enum', 'text', 'md', 'path', 'paths', 'list', 'bool', 'rows'];
 
 export function validateFacts(kind, facts, { strict = false } = {}) {
   const schema = SCHEMAS[kind];
@@ -178,7 +200,7 @@ export function validateFacts(kind, facts, { strict = false } = {}) {
   for (const k of Object.keys(facts)) if (!(k in fields)) violations.push(`${k}: 多余字段（${kind} 不允许）`);
   for (const [k, spec] of Object.entries(fields)) {
     if (facts[k] === undefined) { if (effRequired(spec)) violations.push(`${k}: 必填缺失`); continue; }
-    checkValue(spec, facts[k], k, violations);
+    checkValue(spec, facts[k], k, violations, { strict, parent: facts });
     // 必填字符串字段留空（空白串）等于没填——只查"字段存在"会放过它。
     if (effRequired(spec) && typeof facts[k] === 'string' && !facts[k].trim()) violations.push(`${k}: 必填但为空`);
   }
@@ -348,21 +370,128 @@ export function listKinds() {
   return Object.keys(SCHEMAS);
 }
 
+// 边界渲染（describe 与 describeSubmit 共用）：以 checkValue 为准——list/rows 的 min＝条数；
+// list 的 max＝单条长度；rows 的 max＝条数；其余（text/md/path/id…）的 max＝该字段字数。
+// 两种都用 max 表达，光写 (300) 会被读成条数上限（2026-12-20：self_check 实为「每条≤12字」）。
+/** 必填口径唯一真相（审计 P1：通用 describe 与 emit 相反、ob-task 又不同）：
+ *  required 与 requiredOnEmit 对「新写的回执」都是必填，只是老回执不追溯；
+ *  requiredWhen 是条件必填。渲染统一标出来，别让维护者以为 emit 会放行。
+ */
+function fieldReqLabel(f) {
+  if (f.required) return '必填';
+  if (f.requiredOnEmit) return 'emit 必填（老回执不追溯）';
+  if (f.requiredWhen) return `（${f.requiredWhen.field}=${f.requiredWhen.equals} 时必填）`;
+  return '可选';
+}
+
+function bound(f) {
+  const bits = [];
+  if (f.min !== undefined) bits.push(`≥${f.min} 条`);
+  if (f.max !== undefined) bits.push(f.type === 'rows' ? `≤${f.max} 条` : (f.type === 'list' ? `每条≤${f.max} 字` : `≤${f.max} 字`));
+  return bits.length ? `[${bits.join('，')}]` : '';
+}
+
 export function describe(kind) {
   const s = SCHEMAS[kind];
   if (!s) return `未知 kind: ${kind}\n可用: ${listKinds().join(', ')}`;
   const lines = [`kind=${kind}  ${s.from}→${s.to}  mode=${s.mode}`];
-  if (s.mode === 'fill') {
-    for (const [k, f] of Object.entries(s.fields)) {
-      const req = f.required ? '必填'
-        : (f.requiredWhen ? `（${f.requiredWhen.field}=${f.requiredWhen.equals} 时必填）` : '可选');
-      const c = f.content ? ' [content]' : '';
-      let t = f.type + (f.values ? `{${f.values.join('|')}}` : '') + (f.max ? `(${f.max})` : '') + (f.exists ? ' exists' : '');
-      if (f.allowNone) t += ' |["无"]';
-      lines.push(`  - ${k}: ${t} ${req}${c}`);
-    }
-  } else {
+  if (s.mode !== 'fill') {
     lines.push(`  模式=模板校验（md 分节：${R2_ORDER.join(' → ')}）`);
+    return lines.join('\n');
+  }
+  const rowSpec = (spec, indent) => {
+    // rows 不展开＝调用方只能读源码（本次实测：读预设源码 26 次，占掉 15 分钟里的一大块）
+    if (!spec?.row) return;
+    const reqKeys = Object.entries(spec.row).filter(([, x]) => x.required || x.requiredOnEmit).map(([k]) => k);
+    lines.push(`${indent}每行字段：`);
+    for (const [k, v] of Object.entries(spec.row)) {
+      const vreq = fieldReqLabel(v);
+      const vt = v.type + (v.values ? `{${v.values.join('|')}}` : '');
+      lines.push(`${indent}  · ${[k + ':', vt, bound(v), vreq].filter(Boolean).join(' ')}`);
+    }
+    lines.push(`${indent}必填字段：${reqKeys.join(' / ') || '无'}`);
+  };
+  for (const [k, f] of Object.entries(s.fields)) {
+    const req = fieldReqLabel(f);
+    const c = f.content ? ' [content]' : '';
+    let t = f.type + (f.values ? `{${f.values.join('|')}}` : '') + bound(f) + (f.exists ? ' exists' : '');
+    if (f.allowNone) t += ' |["无"]';
+    lines.push(`  - ${k}: ${t} ${req}${c}`);
+    rowSpec(f, '      ');
+  }
+  return lines.join('\n');
+}
+
+// 叶子「两侧契约」视图：派单（要读什么）+ 提交（要交什么），两侧都讲。
+// 判据＝谁产出这个值：脚本注入 run/debug/receipt_out；脚本产物 blueprint/partitions/template/terms/entries。
+// 由来见 cs-lessons L252。
+export const SCRIPT_OWNED = /^(run|debug|receipt_out|blueprint|partitions|template|terms|entries)$|_out$/;
+
+// 渲染一段字段表（派单或提交都用它）。
+function fieldLines(fields, indent) {
+  const out = [];
+  for (const [k, f] of Object.entries(fields)) {
+    const req = fieldReqLabel(f);
+    const vt = f.type + (f.values ? `{${f.values.join('|')}}` : '');
+    out.push(`${indent}- ${k}: ${[vt, bound(f), req].filter(Boolean).join(' ')}`);
+    if (f.row) {
+      for (const [k2, v] of Object.entries(f.row)) {
+        const vt2 = v.type + (v.values ? `{${v.values.join('|')}}` : '');
+        // requiredOnEmit 也算必填：叶子是「新写回执」，这个语义对它恒成立（只对 check 老回执不追溯）。
+        out.push(`${indent}    · ${k2}: ${[vt2, bound(v), fieldReqLabel(v)].filter(Boolean).join(' ')}`);
+      }
+      const reqKeys = Object.entries(f.row).filter(([, x]) => x.required || x.requiredOnEmit).map(([k2]) => k2);
+      out.push(`${indent}    （每行必填：${reqKeys.join(' / ') || '无'}）`);
+    }
+  }
+  return out;
+}
+
+export function describeSubmit(kind, { payload = null } = {}) {
+  const s = SCHEMAS[kind];
+  if (!s) return `未知 kind: ${kind}\n可用: ${listKinds().join(', ')}`;
+  if (s.mode !== 'fill') return describe(kind);
+  const yours = [], scripts = [];
+  for (const [k, f] of Object.entries(s.fields)) {
+    const isScript = SCRIPT_OWNED.test(k) || (!f.requiredOnEmit && (f.type === 'path' || f.type === 'paths') && !f.content);
+    (isScript ? scripts : yours).push([k, f]);
+  }
+  const lines = [`kind=${kind}  提交格式（只交「你要写的」；「脚本写的」不用管、也别手写）`, ''];
+  lines.push('你要写的（提交 JSON 的顶层字段）：');
+  lines.push(...fieldLines(Object.fromEntries(yours), '  '));
+  if (payload) {
+    // 只渲染**还没打过**的字段（按实际渲染的键去重，不按 schema 键）：
+    // partitions/terms 既是 result schema 字段、又是 payload 主体，却因 SCRIPT_OWNED 被排除在
+    // 「你要写的」之外；若按 schema 键去重就两边都不见了（审计 P1 复发）。
+    const rendered = new Set(yours.map(([k]) => k));
+    const extra = Object.entries(payload.fields).filter(([k]) => !rendered.has(k));
+    lines.push('', '提交 JSON 里的**主体字段**（不在回执 schema 里，是你要交的内容本体）：');
+    if (extra.length) lines.push(...fieldLines(Object.fromEntries(extra), '  '));
+    else lines.push('  （无：主体字段已列在上面「你要写的」里）');
+    if (payload.note) lines.push('  语义：' + payload.note);
+  }
+  if (scripts.length) {
+    lines.push('', '脚本写的（签名时自动填，别自己造）：');
+    lines.push('  ' + scripts.map(([k]) => k).join(' / '));
+  }
+  return lines.join('\n');
+}
+
+// 派单契约：叶子收到派单时要读哪些文件（--dispatch 签发下级派单时也用这份）。
+export function describeDispatch(kind) {
+  const s = SCHEMAS[kind];
+  if (!s) return `未知 kind: ${kind}\n可用: ${listKinds().join(', ')}`;
+  if (s.mode !== 'fill') return describe(kind);
+  const lines = [`kind=${kind}  派单契约（这是**发给**你的那份；你要交什么看「kind+'-result'」）`, ''];
+  lines.push('派单里给你的：');
+  lines.push(...fieldLines(s.fields, '  '));
+  // 脚本产物内联（审计 P1：blueprint_doc 可省略、由 --dispatch 自动派生，原先只写在代码注释，
+  // 叶子照契约反复手写 plan-body.json / blueprint-doc.md）。契约里讲一次，别让人猜。
+  // receipt_out 是回执落点（叶子提交时要用），不是「脚本替你生成的产物」，别混进来。
+  const OUTS = Object.entries(s.fields).filter(([k]) => k.endsWith('_out') && k !== 'receipt_out').map(([k]) => k);
+  if (OUTS.length) {
+    lines.push('', '脚本写的（你提交时由脚本生成，不要自己造中间稿）：' + OUTS.join(' / '));
+    if (kind === 'OB-planverify') lines.push('  blueprint_doc 可省略：--dispatch 会从 blueprint 自动派生 md。');
   }
   return lines.join('\n');
 }

@@ -4,15 +4,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SCHEMAS as RES_SCHEMAS } from './handoff/schemas.mjs';
 import { HW_SCHEMAS } from './handoff/hw-schemas.mjs';
-import { emit, emitBatch, check, validateFacts, listKinds, describe } from './handoff/engine.mjs';
+import { OB_SCHEMAS, OB_PAYLOADS, OB_ARTIFACTS } from './handoff/ob-schemas.mjs';
+import { emit, emitBatch, check, validateFacts, listKinds, describe, describeSubmit, SUPPORTED_TYPES, SCRIPT_OWNED } from './handoff/engine.mjs';
 
-// 两线判据分文件：本测试同时测资料线（schemas.mjs）与作业线（hw-schemas.mjs）。
-const SCHEMAS = { ...RES_SCHEMAS, ...HW_SCHEMAS };
+const SCHEMAS = { ...RES_SCHEMAS, ...HW_SCHEMAS, ...OB_SCHEMAS };
 
 const T = mkdtempSync(join(tmpdir(), 'hoff-'));
 const md = join(T, 'dummy.md'); writeFileSync(md, 'x');
 const pdf = join(T, 'dummy.pdf'); writeFileSync(pdf, 'x');
 const ans = join(T, 'ans-1.md'); writeFileSync(ans, '1. 2\n');
+const pvReceipt = join(T, 'pv-r1.json');
+writeFileSync(pvReceipt, JSON.stringify({ kind: 'OB-planverify-result', schema: 3, facts: { run: T, round: 'r1', status: 'completed', checked: [], unchecked: [], items: [] } }));
 
 let pass = 0, fails = [];
 let hwPass = 0;
@@ -63,7 +65,66 @@ const GOOD = {
   },
   'HW-review': { no: '1', run: T, type: '计算', stem: '求 1+1 的值', answer: join(T, 'ans-1.md'), fmt: 'hw-lint', debug: md },
   'HW-verdict': { no: '1', run: T, answer_sha: 'abc123def456', c: 'ok', f: '机判', locate: '无', debug: md },
+  'OB-plan': {
+    run: T, source_summary: md, source_digest: md, unit_list: md, notes: [md], review_outlines: [md],
+    resource_signals_doc: md,
+    length_mode: 'single-sheet', reviewed_blueprint: md,
+    blueprint_out: join(T, 'blueprint.json'), partitions_out: join(T, 'partitions.json'),
+    template_out: join(T, 'template.md'), terms_out: join(T, 'terms.json'),
+    receipt_out: join(T, 'plan-result.json'),
+  },
+  'OB-plan-result': { run: T, blueprint: md, partitions: md, template: md, terms: md, gaps: [],
+    self_check: ['引用闭合 ✓', '归属唯一 ✓'], plan_verify: [{ round: 'r1', verdict: 'fail', receipt: pvReceipt }, { round: 'r2', verdict: 'pass', receipt: pvReceipt }, { round: 'r3', verdict: 'pass', receipt: pvReceipt }] },
+  'OB-planverify': { run: T, blueprint: md, blueprint_doc: md, unit_list: md, round: 'r1', receipt_out: join(T, 'pv-result.json') },
+  'OB-planverify-result': { run: T, round: 'r1', status: 'completed', checked: ['T1'], unchecked: [],
+    items: [{ item: 'T1', problem: '分区归属不唯一', basis: 'blueprint 分区表', disposition: 'repair' }],
+    receipt_out: join(T, 'pv-result.json') },
+  'OB-write': {
+    run: T, partition: 'S1', sources: [pdf], sources_doc: md, slice_doc: md, template_doc: md, terms_doc: md,
+    blueprint_slice: md, template: md, terms: md,
+    length_mode: 'single-sheet', entries_out: join(T, 's1-entries.json'), receipt_out: join(T, 's1-result.json'),
+  },
+  'OB-write-result': { run: T, partition: 'S1', entries: md, gaps: [] },
+  'OB-verify': { run: T, draft: md, internal: md, blueprint: md, blueprint_doc: md, internal_doc: md, sources: [pdf], receipt_out: join(T, 'verify-result.json') },
+  'OB-verify-result': {
+    run: T, status: 'completed', checked: ['S1-E2'], unchecked: [],
+    items: [{ item: 'S1-E2', problem: '原题答案缺前置条件', basis: '课件第 3 页示例', disposition: 'repair' }],
+  },
+  // —— 开卷成品评估（schemas.mjs 里只追加的 kind）——
+  'D-obgrade': { run: T, pdf, receipt_out: join(T, 'grade-result.json'), baseline: pdf, cases: md, product_root: T, blueprint: md, confirmed_blueprint: md, focus: '这轮细目表改动是否落到成品' },
+  'R-obgrade': {
+    verdict: 'PASS',
+    items: [{ level: 'P2', dim: '检索命中', file: '复习资料-20261211-1200/章1.md',
+      problem: '个别条目的检索词与细目表用词不同', basis: '细目表 E3 写“产生式系统”，成品写“规则系统”' }],
+    dims: [
+      { dim: '检索命中', grade: '良', basis: '抽 12 条关键词，11 条能在正文定位' },
+      { dim: '信息密度', grade: '良', basis: '单页要点 3–5 条，无整段照搬课件' },
+      { dim: '分级执行', grade: '优', basis: '成品逐条对齐已确认细目表的 P0/P1 标记' },
+      { dim: '打印稳定', grade: '中', basis: 'A4 预览 2 处断页，跨页表格表头丢失' },
+    ],
+    uncovered: ['未逐页实打，仅看 A4 预览'],
+    summary: '可作开卷复习材料，打印断页修好后再发',
+  },
 };
+
+// 0) 不变量：schema 里声明的每个字段类型，引擎都必须实现。
+//    这一条防的是「声明了却没实现」——上层只会看到含糊的拒收，于是反复改数据盲试（真实代价：9 分钟）。
+//    加了新 type 忘了写 case、或写了 case 忘了登记，都在这里当场红。
+{
+  const declared = new Set();
+  const walk = (spec) => {
+    if (!spec || typeof spec !== 'object') return;
+    if (spec.type) declared.add(spec.type);
+    if (spec.row) Object.values(spec.row).forEach(walk);
+  };
+  for (const set of [RES_SCHEMAS, HW_SCHEMAS, OB_SCHEMAS]) {
+    for (const s of Object.values(set)) if (s?.fields) Object.values(s.fields).forEach(walk);
+  }
+  const missing = [...declared].filter((t) => !SUPPORTED_TYPES.includes(t));
+  ok(`schema 声明的字段类型引擎全实现（未实现：${missing.join(',') || '无'}）`, missing.length === 0);
+  const unused = SUPPORTED_TYPES.filter((t) => !declared.has(t));
+  ok(`引擎实现的类型都在用（闲置：${unused.join(',') || '无'}）`, unused.length === 0);
+}
 
 // 1) 每个 fill kind 合规样本 → emit + check PASS
 for (const [kind, facts] of Object.entries(GOOD)) {
@@ -71,6 +132,62 @@ for (const [kind, facts] of Object.entries(GOOD)) {
   if (!r.ok) { fails.push(`${kind} 合规应能 emit: ${r.violations.join(';')}`); continue; }
   ok(`${kind} 合规 check PASS`, check(kind, r.out).status === 'PASS');
 }
+
+// 点名返工须同时提供条目定位、问题和依据。复核必须交代未核项，且判定只能返工或剔除。
+const rework = { item: 'S1-E2', problem: '答案缺条件', basis: '源例第 3 页' };
+ok('OB-write 点名返工通过', emitTo('OB-write', { ...GOOD['OB-write'], rework_items: [rework] }, 'ob-rework').ok);
+ok('OB-write 空的返工单拒收', !emitTo('OB-write', { ...GOOD['OB-write'], rework_items: [] }, 'ob-rework-empty').ok);
+ok('OB-verify-result 漏报未核项拒收', !emitTo('OB-verify-result', { ...GOOD['OB-verify-result'], unchecked: undefined }, 'ob-unchecked').ok);
+ok('OB-verify-result 无效处置拒收', !emitTo('OB-verify-result', {
+  ...GOOD['OB-verify-result'], items: [{ ...rework, disposition: 'ignore' }],
+}, 'ob-disposition').ok);
+ok('OB-plan 漏传篇幅模式拒收', !emitTo('OB-plan', { ...GOOD['OB-plan'], length_mode: undefined }, 'ob-plan-mode').ok);
+// 规划复核留痕：r3 未解决项是字符串数组（曾误声明 number → 每次提交必被 engine「未知类型」打回，
+// 规划侧只能盲试 8 次才凑对，白白烧掉 9 分钟）。这条断言守住「声明即能过引擎」。
+ok('OB-plan-result plan_verify 带 unresolved 字符串数组 → PASS', emitTo('OB-plan-result', {
+  ...GOOD['OB-plan-result'],
+  plan_verify: [{ round: 'r1', verdict: 'fail', receipt: pvReceipt, unresolved: ['T02 位置约定未交代'] }, { round: 'r2', verdict: 'pass', receipt: pvReceipt }, { round: 'r3', verdict: 'pass', receipt: pvReceipt, unresolved: ['T03 记号自相矛盾'] }],
+}, 'ob-pv-unresolved').ok);
+ok('OB-plan-result plan_verify 的 unresolved 非数组 → 拒收', !emitTo('OB-plan-result', {
+  ...GOOD['OB-plan-result'],
+  plan_verify: [{ round: 'r1', verdict: 'fail', receipt: pvReceipt, unresolved: 2 }, { round: 'r2', verdict: 'pass', receipt: pvReceipt }, { round: 'r3', verdict: 'pass', receipt: pvReceipt }],
+}, 'ob-pv-unresolved-bad').ok);
+// plan_verify.receipt 是**路径**不是复核结论文字（2026-12-20 实测：模型把「r1 全量复核：…均通过」
+// 写进这里，checkPlan 拿它当路径 → 整轮 failed）。声明成 text 时引擎不管，只有 checkPlan 才发现。
+ok('OB-plan-result plan_verify.receipt 填结论文字 → 拒收', !emitTo('OB-plan-result', {
+  ...GOOD['OB-plan-result'],
+  plan_verify: [{ round: 'r1', verdict: 'pass', receipt: 'r1 全量复核：引用闭合均通过' }],
+}, 'ob-pv-receipt-text').ok);
+ok('OB-plan-result plan_verify.receipt 填不存在的路径 → 拒收', !emitTo('OB-plan-result', {
+  ...GOOD['OB-plan-result'],
+  plan_verify: [{ round: 'r1', verdict: 'pass', receipt: join(T, 'nope.json') }],
+}, 'ob-pv-receipt-missing').ok);
+// 嵌套 requiredOnEmit 必须真的执行（审计 P1：checkRow 原先只认 required，emit 放行、checkPlan 才红）
+ok('OB-plan-result plan_verify 缺 receipt → emit 即拒（不等 checkPlan）', !emitTo('OB-plan-result', {
+  ...GOOD['OB-plan-result'],
+  plan_verify: [{ round: 'r1', verdict: 'pass' }],
+}, 'ob-pv-receipt-missing-row').ok);
+ok('OB-plan-result 缺产物拒收', !emitTo('OB-plan-result', { ...GOOD['OB-plan-result'], blueprint: join(T, 'missing.json') }, 'ob-missing').ok);
+// 调试开关（2026-12-13 开卷线补 debug）：六 kind 都有可选 debug；空白串拒收、合法目录放行。
+ok('OB-plan 带 debug 目录 → PASS', emitTo('OB-plan', { ...GOOD['OB-plan'], debug: T }, 'ob-debug').ok);
+ok('OB-verify-result 带空白 debug 串 → 拒收', !emitTo('OB-verify-result', { ...GOOD['OB-verify-result'], debug: '  ' }, 'ob-debug-blank').ok);
+ok('OB-write 带候选图清单 source_figures → PASS', emitTo('OB-write', { ...GOOD['OB-write'], source_figures: md }, 'ob-figs').ok);
+
+// 开卷成品评估回执：正例已在 GOOD；反例覆盖缺 dims / 四维缺项 / verdict 越界 / items.level 越界。
+ok('R-obgrade 缺 dims 应 rejected（四维结论必须表态）', (() => { const f = { ...GOOD['R-obgrade'] }; delete f.dims; return !emitTo('R-obgrade', f, 'obg-nodims').ok; })());
+ok('R-obgrade dims 少一行（四维缺项）应 rejected', !emitTo('R-obgrade', { ...GOOD['R-obgrade'], dims: GOOD['R-obgrade'].dims.slice(0, 3) }, 'obg-dim3').ok);
+ok('R-obgrade 四行同维拒收', !emitTo('R-obgrade', { ...GOOD['R-obgrade'], dims: Array(4).fill(GOOD['R-obgrade'].dims[0]) }, 'obg-dup').ok);
+ok('D-obgrade 无回执落点拒发', !emitTo('D-obgrade', { ...GOOD['D-obgrade'], receipt_out: undefined }, 'obg-no-out').ok);
+ok('R-obgrade verdict 越界应 rejected', !emitTo('R-obgrade', { ...GOOD['R-obgrade'], verdict: 'MAYBE' }, 'obg-verdict').ok);
+ok('R-obgrade items.level 越界应 rejected', !emitTo('R-obgrade', { ...GOOD['R-obgrade'], items: [{ ...GOOD['R-obgrade'].items[0], level: 'P3' }] }, 'obg-level').ok);
+ok('R-obgrade 缺 uncovered 应 rejected（未核项不能沉默）', (() => { const f = { ...GOOD['R-obgrade'] }; delete f.uncovered; return !emitTo('R-obgrade', f, 'obg-nouncovered').ok; })());
+ok('R-obgrade 缺 summary 应 rejected', (() => { const f = { ...GOOD['R-obgrade'] }; delete f.summary; return !emitTo('R-obgrade', f, 'obg-nosummary').ok; })());
+ok('R-obgrade dims 追加行应放行（四维各一行之外允许补同维依据）', (() => {
+  const r = emitTo('R-obgrade', { ...GOOD['R-obgrade'], dims: [...GOOD['R-obgrade'].dims, { dim: '打印稳定', grade: '良', basis: '二次预览页眉未漂移' }] }, 'obg-extra');
+  return r.ok && check('R-obgrade', r.out).status === 'PASS';
+})());
+ok('D-obgrade 缺 pdf 应 rejected', (() => { const f = { ...GOOD['D-obgrade'] }; delete f.pdf; return !emitTo('D-obgrade', f, 'obg-nopdf').ok; })());
+ok('D-obgrade focus 超 200 字应 rejected', !emitTo('D-obgrade', { ...GOOD['D-obgrade'], focus: 'x'.repeat(201) }, 'obg-focus').ok);
 
 // 2) 关键反例
 ok('多余字段应 rejected', !emitTo('F3-solve', { ...GOOD['F3-solve'], format: 'x' }, 'b1').ok);
@@ -203,6 +320,137 @@ ok('overlap 多段应 PASS', (() => { const r = emitTo('F1-collect', { ...GOOD['
   okHw('describe HW-job 标明 url 的 requiredWhen（delivery=网页 时必填）', describe('HW-job').includes('delivery=网页 时必填'));
 }
 
+// 3b) describe 是调用方唯一的契约入口：边界必须自解释，rows 必须展开。
+//     曾把 list 的「单条长度」渲染成裸 (12)，读的人当条数用；rows 完全不展开 → 调用方只能去读源码
+//     （2026-12-20 实测：规划侧读预设源码 26 次、15 分钟里的一大块耗在这）。
+{
+  ok('describe OB-plan 列出 resource_signals_doc（资料线信号 md）', /resource_signals_doc: path/.test(describe('OB-plan')));
+  const d = describe('OB-plan-result');
+  ok('describe 区分「条数」与「字数」（list 的 max 是单条长度）', /list\[≥1 条，每条≤60 字\]/.test(d));
+  ok('describe 展开 rows 的每行字段', /每行字段：/.test(d) && /· round: enum\{r1\|r2\|r3\} 必填/.test(d));
+  ok('describe 列出 rows 的必填字段', /必填字段：round \/ receipt \/ verdict/.test(d));
+  // 必填口径统一（审计 P1）：requiredOnEmit 在 describe 与 emit 必须同向，别显示「可选」却在 emit 拒收。
+  ok('describe 与 emit 的 requiredOnEmit 口径一致', /emit 必填（老回执不追溯）/.test(describe('OB-plan')));
+  // 契约段不许重复打印同一字段（审计 P2：原 two 段重复 13 处）
+  const d2 = describeSubmit('OB-verify-result', { payload: OB_PAYLOADS['OB-verify'] });
+  const top = d2.split('提交 JSON 里的')[0];
+  const body = (d2.split('提交 JSON 里的')[1] || '').split('脚本写的')[0];
+  const topKeys = [...top.matchAll(/^  - ([a-z_]+):/gm)].map((m) => m[1]);
+  const bodyKeys = [...body.matchAll(/^  - ([a-z_]+):/gm)].map((m) => m[1]);
+  ok(`提交契约两段字段不重复（交集：${topKeys.filter((k) => bodyKeys.includes(k)).join(',') || '无'}）`,
+    topKeys.every((k) => !bodyKeys.includes(k)));
+  // text 的 max 是「字数」不是「条数」：拿含 text 字段的 kind 验（OB-plan-result 已无 text）
+  ok('describe 的 text 边界标成字数而非条数', /problem: text \[≤300 字\]/.test(describe('OB-verify-result')));
+  ok('describe 不再出现裸数字括号（歧义源）', !/\(\d+\)/.test(d));
+}
+
+// 3c) 提交契约（describeSubmit）是叶子唯一的契约入口：必须覆盖每个 OB 派单的**结果** schema，
+//     且必须把「叶子要填的」与「脚本写的」分开，并讲出**payload 主体**。
+//     由来：formats 手抄表漏了 OB-plan-result 整个 kind（模型无从得知 self_check/plan_verify 的形状，
+//     只好 grep 预设源码：实测 plan 34 次 + verify 22 次）；整改后又漏了 payload 主体
+//     （topics/entries 不在 schema 里）——照契约填仍 100% 被拒，模型还是得回去读源码。
+{
+  const DISPATCH = ['OB-plan', 'OB-write', 'OB-verify', 'OB-planverify'];
+  for (const k of DISPATCH) {
+    const d = describeSubmit(k + '-result', { payload: OB_PAYLOADS[k] });
+    ok(`${k} 的提交契约可渲染且分三段`, /你要写的/.test(d) && /脚本写的/.test(d) && /主体/.test(d));
+    // 叶子要填的必填字段必须出现在契约里；脚本写的那些（run/receipt_out/产物路径）本就不该出现
+    const spec = OB_SCHEMAS[k + '-result'].fields;
+    const yours = d.split('脚本写的（签名时自动填')[0];
+    const missing = Object.entries(spec)
+      .filter(([name, f]) => (f.required || f.requiredOnEmit) && !SCRIPT_OWNED.test(name))
+      .map(([name]) => name)
+      .filter((name) => !yours.includes(name));
+    ok(`${k} 提交契约含全部「叶子要填的」必填字段（缺：${missing.join(',') || '无'}）`, missing.length === 0);
+    // **payload 主体必须讲出来**（审计 P0-A）：不在回执 schema 里，但叶子要交，不讲就必被拒。
+    // 判据落在 payload 那一段里（全文含 name 会被别处同名串骗过）。
+    const payload = OB_PAYLOADS[k];
+    // 字段可在「你要写的」或「主体字段」任一段：schema 内字段只在前段渲染一次（审计 P2 去重）
+    const missingPayload = Object.entries(payload.fields)
+      .filter(([, f]) => f.required)
+      .map(([name]) => name)
+      .filter((name) => !new RegExp(`(^|\\s)- ${name}:`, 'm').test(d));
+    ok(`${k} 提交契约含全部 payload 必交字段（缺：${missingPayload.join(',') || '无'}）`, missingPayload.length === 0);
+    // **叶子必交的 payload 形状不能是空表**：上面那条查的是「契约有没有渲染出来」，
+    // 若 OB_PAYLOADS 本身被删空，两边同时变空 → 断言自证循环恒绿（注入验证实测）。
+    // 所以再钉一条**与实现无关**的期望：每个派单 kind 至少有一个叶子必交的内容字段。
+    ok(`${k} 的 payload 至少有一个叶子必交字段（防表被删空后自证循环）`,
+      Object.values(payload.fields || {}).some((f) => f.required));
+  }
+  // 脚本写的字段不得混进「你要写的」——否则叶子会去手写产物（实测 blueprint 被手写 23 次）
+  const planContract = describeSubmit('OB-plan-result', { payload: OB_PAYLOADS['OB-plan'] });
+  const yourSection = planContract.split('提交 JSON 里的')[0];
+  ok('OB-plan-result 契约把手写产物排除在「你要写的」之外', !/blueprint/.test(yourSection));
+  // payload 形状是唯一真相：OB_PAYLOADS 的每个派单 kind 都得有，且 fields 非空
+  const noPayload = DISPATCH.filter((k) => !OB_PAYLOADS[k] || !Object.keys(OB_PAYLOADS[k].fields || {}).length);
+  ok(`每个派单 kind 都有 payload 形状（缺：${noPayload.join(',') || '无'}）`, noPayload.length === 0);
+
+  // 产物字段名也是单一真相（审计 P1：原在 ob-work / ob-production / ob-task 各抄一份）：
+  // OB_ARTIFACTS 声明的每个产物，必须在**派单 schema 有 <名>_out、在结果 schema 有 <名>**。
+  for (const [k, arts] of Object.entries(OB_ARTIFACTS)) {
+    const bad = arts.filter((a) => !OB_SCHEMAS[k]?.fields?.[a + '_out'] || !OB_SCHEMAS[k + '-result']?.fields?.[a]);
+    ok(`${k} 的产物字段名在派单/结果两侧成对（缺：${bad.join(',') || '无'}）`, bad.length === 0);
+  }
+
+  // **锚源码文本**的硬断言（防自证循环）：上面几条读的是运行时对象，实现与断言同时变时恒绿。
+  // 判据＝「OB_PAYLOADS 里每个派单 kind 的 fields 至少声明 N 个必交字段」——按**块**数，
+  // 不按字段名（字段名在别处会重名：topics 同时出现在 payload 与 partitionRow 里，按名字查会假绿）。
+  const schemaSrc = readFileSync(new URL('./handoff/ob-schemas.mjs', import.meta.url), 'utf8');
+  const payloadBlock = schemaSrc.split('export const OB_PAYLOADS')[1] || '';
+  const REQUIRED_MIN = { 'OB-plan': 3, 'OB-write': 1, 'OB-verify': 4, 'OB-planverify': 5 };
+  for (const [k, n] of Object.entries(REQUIRED_MIN)) {
+    const at = payloadBlock.indexOf(`'${k}':`);
+    const seg = at >= 0 ? payloadBlock.slice(at, payloadBlock.indexOf("'OB-", at + 5) >>> 0 || undefined) : '';
+    const declared = (seg.match(/required: true/g) || []).length;
+    ok(`${k} 的 payload 在源码里声明 ≥${n} 个必交字段（实得 ${declared}）`, declared >= n);
+  }
+}
+
+// 3d) 「派单 kind 清单」与「schema」必须双向对齐——这是 formats 漏 kind 事故的通用形式。
+//     事故形态：schema 有 OB-plan-result、派单表没有 → 叶子查得到 schema 却提交不了，
+//     或者反过来（派单表有、schema 没有）→ 提交必被引擎拒。两边任一失配都只能靠读源码发现。
+{
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('./ob-task.mjs', import.meta.url), 'utf8');
+  const m = /const HANDLERS = \{([^}]*)\}/.exec(src);
+  ok('ob-task 的 HANDLERS 表可解析', !!m);
+  const handlers = [...m[1].matchAll(/'(OB-[a-z]+)'/g)].map((x) => x[1]).sort();
+  const schemas = Object.keys(OB_SCHEMAS).filter((k) => !k.endsWith('-result')).sort();
+  ok(`HANDLERS 与 schema 的派单 kind 一致（HANDLERS=${handlers.join(',')} / schema=${schemas.join(',')}）`,
+    JSON.stringify(handlers) === JSON.stringify(schemas));
+  // 每个派单 kind 都必须有对应的 result schema（否则叶子提交无处落地）
+  const noResult = handlers.filter((k) => !OB_SCHEMAS[k + '-result']);
+  ok(`每个派单 kind 都有 result schema（缺：${noResult.join(',') || '无'}）`, noResult.length === 0);
+}
+
+// 3e) **三向不变量**（审计 P1 根因）：schema 声明 × describe 渲染 × emit 消费必须同向。
+//     已复发多次：requiredOnEmit 显示可选但 emit 必填；嵌套 requiredOnEmit 不执行；
+//     plan_verify 显示可选但 handler 强求；budget 写进 persona 但 schema 无字段。
+//     判据：每个 fill kind 的 requiredOnEmit 字段，describe 必须标「emit 必填」，
+//     且 emit 缺它必须拒收（strict），check 缺它必须放行（不追溯老回执）。
+{
+  const emitRequired = (kind) => Object.entries(SCHEMAS[kind]?.fields || {})
+    .filter(([, f]) => f.requiredOnEmit)
+    .map(([k]) => k);
+  const checkFixtures = { 'OB-plan-result': GOOD['OB-plan-result'], 'R-grade': { ...GOOD['R-grade'] } };
+  for (const [kind, fields] of Object.entries(checkFixtures)) {
+    const decl = emitRequired(kind);
+    if (!decl.length) continue;
+    const d = describe(kind);
+    for (const f of decl) {
+      ok(`${kind}.${f} 的 declare→render 一致（标 emit 必填）`,
+        new RegExp(`- ${f}: .*emit 必填`).test(d));
+    }
+  }
+  // 嵌套 requiredOnEmit：describeSubmit 必须标出，emit 缺它必须拒（已由 receipt 断言覆盖，
+  // 这里是通用形式：只要 schema 声明了 row 内 requiredOnEmit，就要有行为断言兜底）。
+  const nested = Object.entries(OB_SCHEMAS).flatMap(([kind, sc]) =>
+    Object.entries(sc.fields || {}).flatMap(([fk, f]) =>
+      Object.entries(f.row || {}).filter(([, v]) => v.requiredOnEmit).map(([rk]) => `${kind}.${fk}.${rk}`)));
+  ok(`嵌套 requiredOnEmit 有行为断言兜底（${nested.join(',') || '无'}）`,
+    nested.length === 0 || nested.some((x) => x === 'OB-plan-result.plan_verify.receipt'));
+}
+
 // 3) 真实多嘴包 fixture → emit 必 FAIL
 {
   const fx = 'tools/fixtures/handoff/bad-real-multitask-F3.json';
@@ -262,8 +510,11 @@ ok('R2 未知分节 FAIL', check('R2-solve', w('r2u.md', r2good + '\n## 备注\n
   try { cordis = readFileSync('cordis.patch.yml', 'utf8'); } catch { cordis = ''; }
   const refs = new Set();
   for (const m of cordis.matchAll(/handoff\.mjs\s+(?:emit|check)\s+([A-Za-z][A-Za-z0-9-]+)/g)) refs.add(m[1]);
+  // 开卷线的派单与结果信封由 tools/ob-task.mjs 统一签发与核收，persona 只引用该入口。
+  const obTask = readFileSync('tools/ob-task.mjs', 'utf8');
+  for (const k of kinds.filter((k) => k.startsWith('OB-'))) ok(`OB kind 由 ob-task 派单或结果入口引用: ${k}`, obTask.includes(`'${k}'`) || obTask.includes("kind+'-result'"));
   for (const r of refs) ok(`persona 引用的 kind 存在: ${r}`, r in SCHEMAS);
-  if (cordis) for (const k of kinds) ok(`kind 至少被一个角色引用: ${k}`, refs.has(k));
+  if (cordis) for (const k of kinds.filter((k) => !k.startsWith('OB-'))) ok(`kind 至少被一个角色引用: ${k}`, refs.has(k));
 }
 
 // 7) R2 模板分节 ⊆ schemas.sections（防分节级漂移）
@@ -341,6 +592,18 @@ ok('R2 未知分节 FAIL', check('R2-solve', w('r2u.md', r2good + '\n## 备注\n
   ok('emit 目标不可解析时拒写（不吃掉半写现场）', !r.ok && (r.violations || []).some((v) => /不是可解析的回执/.test(v)));
 }
 
+// 派单字段必须载得住真实载荷（审计 P1）：review() 下发的 g3_hard 是 G3 硬项长句，
+// 单条 49 字；只测 type==='list' 会绿但 emit 拒写（L258→审计 P0 复发）。
+{
+  // 载荷必须真的超过旧上限 40；否则退化成 max:40 时这条断言仍绿。
+  const LONG = '条目 42 正文含未剥离锚点标记，需在装配阶段按稳定键逐条做实并回写门禁结论，避免把制作痕迹带进成品';
+  ok('g3_hard 样本确实长于旧上限', LONG.length > 40);
+  ok('g3_hard 真实长句载荷过 validateFacts strict',
+    validateFacts('OB-verify', { ...GOOD['OB-verify'], g3_hard: [LONG] }, true).length === 0);
+  const dispatchFields = Object.keys(OB_SCHEMAS['OB-verify'].fields);
+  ok('生产 review 下发的派单字段 ⊆ OB-verify schema', ['draft','internal','targets','trace_gaps','g3_suspects','g3_hard','deviations','blueprint','blueprint_doc','internal_doc','sources','receipt_out'].every(k => dispatchFields.includes(k)));
+}
+
 rmSync(T, { recursive: true, force: true });
 if (fails.length) { console.error('handoff.test: FAILED\n - ' + fails.join('\n - ')); process.exit(1); }
-console.log(`handoff.test: ${pass}/${pass} assertions passed（含作业线 hw 断言 ${hwPass} 条）`);
+console.log(`handoff.test: ${pass}/${pass + fails.length} assertions passed（含作业线 hw 断言 ${hwPass} 条）`);

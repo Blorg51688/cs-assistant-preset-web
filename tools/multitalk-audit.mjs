@@ -49,8 +49,10 @@ if (args.includes('--sessions') || args.includes('--workspace')) {
   }
   // 合规 = 单行绝对路径，或 persona 明确许可的两种协议消息：
   //   「阻塞：<一句>」          —— 需上级决策、无法继续
-  //   「【R2 增量复核】…」      —— 资料线 synth→verify 的第 2 轮增量复核（persona 明定三样正文，
-  //                                天生多行；无回执形态，见 cordis:693）。豁免但仍计量，不算违规。
+  //   「【R2 增量复核】…」      —— **作业线** cs-hw-worker→cs-hw-verify 的第 2 轮续跑（按工人根提示传增量，
+  //                                天生多行、无回执形态；见 cordis.patch.yml「第 2 轮只传增量」）。
+  //                                资料线不再走这条通道（第二轮改用 F4-verify phase=确认，带回执路径）；
+  //                                历史会话仍会命中，故识别与豁免保留。豁免但仍计量，不算违规。
   const isProtocol = (x) => {
     if (/^阻塞[：:]/.test(x) && x.split('\n').length <= 2) return true;
     if (/^【R2 增量复核】/.test(x) && x.split('\n').length <= 40 && Buffer.byteLength(x) <= 8000) return true;

@@ -5,7 +5,7 @@
 // 真实事故：`HW-answer.run` 同时被定义为 `path+exists`（运行目录）和 `enum`（实跑结果），
 // enum 覆盖 path，于是「运行目录是否存在」从来没被检查过——靠人读 schema 看不出。
 //
-// 用法：node tools/check-schema-dupkeys.mjs [文件…]（默认两个 schema 文件）
+// 用法：node tools/check-schema-dupkeys.mjs [文件…]（默认检查各线 schema 文件）
 // 退出码：有重复键 → 1。
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
 const files = process.argv.length > 2
   ? process.argv.slice(2)
-  : [join(here, 'handoff/schemas.mjs'), join(here, 'handoff/hw-schemas.mjs')];
+  : ['schemas.mjs', 'hw-schemas.mjs', 'ob-schemas.mjs'].map((name) => join(here, 'handoff', name));
 
 let problems = 0;
 for (const file of files) {

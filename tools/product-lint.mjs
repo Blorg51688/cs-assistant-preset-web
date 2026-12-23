@@ -2,17 +2,41 @@
 // 成品确定性检查器（production-safe，不依赖 debug/日志）
 // 用法: node "$DSH_PROFILE_DIR/node_modules/@local/dsh-cs-assistant-preset-web/skills/cs-review-check/check.mjs" <复习资料目录 或 单个.md> [--json]
 // 规则一览（唯一真相；新增一律追加，不复用旧号）：
+//   三档（2026-12-18，同步开卷线 L229「脚本只出嫌疑、复核做实」）：
+//     HARD    ＝ 结构性缺陷，判的是「渲染会不会坏／文件在不在」，确定性事实、无判断空间 → 命中即退出码 1，闸门直接拦。
+//     SUSPECT ＝ 字串型规则，判的是「这段文字像不像过程痕迹」，**有判断空间**（合法话术「数据来源：」与过程痕迹同形）→
+//               命中不计退出码，只带定位报给复核。**「做实」＝判这条命中是否触犯了规则背后要防的那件事，不是再看一遍字面是否命中**
+//               （字面命中必然成立，那样做实＝假绿换个位置）。逐条问：「这几个字在这里，是不是规则想拦的那种东西？」
+//               成立 → 记 item 判 ng、回统合修；不成立（合法话术恰好同形）→ 记依据放行。**不为消嫌疑改字**（规则 50 的来历）。
+//     WARN/INFO＝ 软建议，不计退出码，改不改由生产者按教学需要定。
+//   SUSPECT 五类（rule ID 稳定，输出 `? [Sxx] L…`；做实＝判背后要防的事，不判字面。判据问句+正反例在此，persona/skill 不另抄）：
+//     [S1]  过程痕迹 TRACE：防内部流程记号漏进成品。问「这是流程记号，还是正文该写的话？」
+//           成立＝`[缺: p36]`／`[源:课件]`／`UNIT-14`／「占位初稿·收口时合并」；不成立＝讲调度算法时正文写「源节点」「缺页率」（词形同，非记号）。
+//     [S46] 来源·页码：防内部溯源页码混进读者正文（映射只留 _meta）。问「这是页注/出处，还是正文口径？」
+//           成立＝「来源：课件 p36」「（课件 p14）」「第 27 页」；不成立＝「数据来源：学生调查」「第 3 章第 2 节」（正文语义，非溯源标记）。
+//           实测（2026-12-19 两课）：191+17 处命中的是进程编号 P1–P4、『课件 P3=11』里的 P3 → 判不成立（进程名不是页码）。
+//     [S25] 写作提示标签：防给写作者的操作提示留在成品。问「这是脚手架，还是知识点名称恰好同形？」
+//           成立＝`**一句话定位**：`／`**承接上文**，`／`**大白话**：`；不成立＝术语表把「边界」「怎么用」当被解释的知识点（非指令口吻）。
+//     [S23] 例题内部标题：防目录层级把例题拆成多节（例题只到「题」一级）。问「这是例题内模块被拆成标题，还是例题结束后的正常小节？」
+//           成立＝`### 例题`下`#### 题干`／`### 答案`；不成立＝例题结束后的`### 小结`／下一`##`节（不在例题块内）。
+//     [S50] 机械替换残留：防为消页码做字符串手术毁掉正文。问「『见块内』是替换残留，还是正文本来就这么说？」
+//           成立＝`f(见块内 )`／`Metro见块内olis`（字母/括号被切开）；不成立＝正文写「见块内图」（完整词组，非手术痕迹）。
+//     （49 考点清单缺块按块标记计数、不读文字含义，仍 HARD；48 溯源与缺口.md 在成品目录是文件位置，仍 HARD。）
+//     真实样本覆盖：S46 已有两课实测（正例：页注；反例：进程名/正文口径）；S1/S23/S25/S50 尚无真实触发样本，误报率待积累（勿据此说它们"没问题"）。
 //   HARD：28 图引用不存在
-//   WARN：23 大段无结构散文 / 24 同题重叠 / 25 写作提示标签 / 26 标题紧贴上段 / 27a 表格前缺空行 /
+//   WARN：15 大段无结构散文 / 24 同题重叠 / 26 标题紧贴上段 / 27a 表格前缺空行 /
 //   HARD：27b 表格列数不一致（单元格 `|` 未转义；渲染必坏，2026-11-26 由 WARN 升档，人导术语表 L27 因此出过门） /
 //         29 图宽>1200（WARN）／同节图表重复（**INFO**，未校准：实测 5 课 31 条、抽核 4 条全误报） / 30 大标题章号≠文件序号 / 31 `[!warning]` 语法与提示块>3 /
 //         32 公式编号悬空或重复 / 33 图额（>8张/文件、>8MB/目录） / 34 INDEX 一致性＋行格式 / 35 例题步骤图贴位 /
-//         36 文件级 ## 图 / 37 例题步骤号重复 / 38 例题题干 >1 张图 / 39 裸 * 强调误解析 / 40 INDEX 登记失真 /
+//         36 文件级 ## 图 / 37 例题步骤号重复 / 38 例题题干 >1 张图 / 39 裸 * 强调误解析 /
+//         40 INDEX 登记失真（含「待登记」形态，2026-12-09 补：INDEX 写待登记/他块/未引用而本目录其实引用了＝假缺口信号） /
 //         42 00 承诺的标注记号未在正文出现（WARN，未校准）
 //         45 跨块引用可核性（三档：45a 标题对不上 WARN ／ 45b 裸引用且节号不存在 WARN ／ 45c 裸引用节号存在 INFO）
 //         41 00↔成品 .md 一一对应（悬空 HARD ／ 孤文件 HARD·2026-11-24 演练后升档）
-//         1  过程痕迹新增「占位自述」（HARD）：占位初稿／待合并各块／收口时合并
-//   规则 1–22 为早期条目（正文体例/编号/页码等），此处不逐个重列，见代码内联注释。
+//         1  过程痕迹 TRACE [S1]（嫌疑）：[缺:]/[源:]/UNIT-/占位初稿等，做实按头部 [S1]
+//   规则 1–22 为早期条目（正文体例/编号等），此处不逐个重列，见代码内联注释。
+//   **旧口径已废（2026-12-08）**：4 行内页码 WARN 与 4b「必须有页码对照表」HARD 一并删除——成品内零页码，
+//   页码映射写 `_meta/页码映射-<块>.md`（溯源同理）。47 纯文本公式首轮为 WARN，校准后再定档。
 //   校准状态：39/40 为 2026-11-21 新增，只在少数历史成品上验过（AI 基线/数字图像），待再积 3 课；
 //   若某课出现误报，改判据或降级，别直接删（删了 fixture 白写）。
 // 规则是「成品级」硬/软检查，供统合自检 与 协调收口 在【任何】跑里调用（debug 关闭时同样有效）。
@@ -72,8 +96,10 @@ const TRACE = [
 
 const warnedDirs = new Set();
 const warnedIndex = new Set();
-let hardTotal = 0, warnTotal = 0, infoTotal = 0;
+let hardTotal = 0, warnTotal = 0, infoTotal = 0, suspectTotal = 0;
 const report = [];
+// 字串型规则的级别：命中只报嫌疑，不计退出码（由复核做实，见头部「三档」）。
+const SUSPECT = 'SUSPECT';
 
 for (const file of files) {
   const s = fs.readFileSync(file, 'utf8');
@@ -83,7 +109,7 @@ for (const file of files) {
 
   // 1) 过程痕迹（硬）
   lines.forEach((ln, i) => {
-    for (const [re, msg] of TRACE) if (re.test(ln)) issues.push({ level: 'HARD', line: i + 1, msg, excerpt: ln.trim().slice(0, 60) });
+    for (const [re, msg] of TRACE) if (re.test(ln)) issues.push({ level: SUSPECT, rule: 'S1', line: i + 1, msg, excerpt: ln.trim().slice(0, 60) });
   });
 
   // 2) 公式（硬）
@@ -129,38 +155,57 @@ for (const file of files) {
     }
   }
 
-  // 4) 行内页码（软：正文出现「第N页」）
-  let inPageTable = false; const inlinePage = [];
-  lines.forEach((ln, i) => {
-    if (/^##\s*页码对照表/.test(ln)) inPageTable = true;
-    else if (/^##\s/.test(ln)) inPageTable = false;
-    const inlineHit = /第\s*\d+\s*页/.test(ln)
-      || /课件\s*[pP]\s*\d+/.test(ln)
-      || /第[一二三四五六七八九十\d]+章\s*[^\n]{0,6}[pP]\s*\d+/.test(ln)
-      || /原页\s*[pP]\s*\d+/.test(ln);
-    // 例题标题按体例必须带（课件 pN），不算行内页码
-    const isExamHead = /^#{2,4}\s*例题/.test(ln)
-    if (!inPageTable && !isExamHead && !/^\s*\|/.test(ln) && inlineHit) inlinePage.push(i + 1);
-  });
-  if (inlinePage.length) issues.push({ level: 'WARN', line: inlinePage[0], msg: `正文出现行内页码 ${inlinePage.length} 处（页码应集中到页码对照表）: 行 ${inlinePage.slice(0,8).join(',')}` });
-
-  // 4b) 块成品必须有页码对照表（硬）：正文不散标页码，集中在该节
-  if (/^##\s*块全景\s*$/m.test(s) && !/^##\s*页码对照表\s*$/m.test(s))
-    issues.push({ level: 'HARD', line: null, msg: '缺「## 页码对照表」节（块成品要求页码集中对照）' });
+  // 46) 来源痕迹（硬，2026-12-08）：成品是给人读的教材，**不出现任何来源/页码**——
+  //     页码映射与溯源只留 `_meta`（采集卡的 `[源:文件 p页]`、统合的 `_meta/页码映射-<块>.md`）。
+  //     旧口径（4/4b：「页码集中到页码对照表」）已废：那仍把页码带进成品。
+  {
+    const src = [];
+    lines.forEach((ln, i) => {
+      if (/!\[|figures\/|\.png|\.jpe?g|^```|`[^`]*`/.test(ln)) return; // 图片引用与行内代码里的 p<数字> 是文件名，不是页码
+      // 表格行**不再豁免**（2026-12-09 计算机系统结构Ⅱ 首跑：考点清单「条目｜依据」114 行页码全在表格里，
+      // 豁免把它们全放行；术语表合法列用的是节号（2.2），根本不匹配 pN 模式——豁免保护的是不存在的场景）。
+      const hits = [
+        /来源\s*[：:]/,                                    // 来源：[课件原题 p36-p37]
+        /课件\s*[pP]\s*\d+/,                              // 课件 p36 / 课件 pN
+        /原页\s*[pP]\s*\d+/,
+        /第\s*\d+\s*页/,
+        /[（(]\s*[pP]\s*\d+(\s*[-–~]\s*[pP]?\s*\d+)?\s*[）)]/, // （课件 p36–p37）/（p12）
+        /(?<![A-Za-z0-9_$\/-])[pP]\s?\d{1,3}(?![0-9A-Za-z])/, // 裸 p35 / p 35（排除文件名 p9-1、数学变量）
+      ];
+      if (hits.some((re) => re.test(ln))) src.push(i + 1);
+      if (/^##\s*页码对照表/.test(ln)) src.push(i + 1);
+    });
+    if (src.length) issues.push({ level: SUSPECT, rule: 'S46', line: src[0], msg: `疑似来源/页码痕迹 ${src.length} 处（页码与出处只留 _meta；正文要指路就写「见 <节名>」）: 行 ${src.slice(0, 8).join(',')}` });
+  }
 
   // 4c) 成品内链接不得带「复习资料/」前缀（自身目录内会失效）
   if (/\]\(复习资料[-0-9A-Za-z]*\//.test(s))
     issues.push({ level: 'HARD', line: null, msg: '链接写成「复习资料…/…」——成品就在该目录，加前缀会失效；改用同目录相对路径' });
 
 
-  // 23) 例题体例：例题与其内部小节不得同级（### 题干 会打断「一题一块」）
+  // 例题内部五模块＝独占一行的加粗行首标签（2026-12-15 起不再用 #### 标题：目录里粒度到「题」即可）。
+  const EX_MODS = '题干|综合思路|答题步骤|答案|易错';
+  const isExMod = (l) => new RegExp('^\\s*\\*\\*(?:' + EX_MODS + ')\\*\\*\\s*$').test(l);
+
+  // 23) 例题体例：例题内部不得出现任何三/四级标题（persona 声明的范围＝机检范围）。
+  //     2026-12-15：模块从 #### 改加粗标签后，旧判据只认 5 个模块名，`#### 图示`/`### 说明` 之类漏网。
+  //     例题内本就不该有标题（目录里例题只到「题」一级），任意 #{3,4} 标题报 [S23] 嫌疑；例题标题行本身在上方已被 return 跳过。
   {
     let inEx = false;
     lines.forEach((ln, i) => {
       if (/^#{1,2}\s/.test(ln)) { inEx = false; return; }
       if (/^###\s+(例题|题\s|题[0-9]|Q\s*\d)/.test(ln) || /^\*\*(?:例题|习题|题)\s*\d*/.test(ln)) { inEx = true; return; }
-      if (inEx && /^###\s+(题干|综合思路|答题步骤|答案|易错)\s*$/.test(ln))
-        issues.push({ level: 'HARD', line: i + 1, msg: '例题内部小节用了 ###（与例题同级，结构断开）；改用 ####' });
+      // 同级 `###` 标题：模块名（题干/答案/……）＝例题被拆成同级块，判 HARD；
+      // 其它（如 `### 小结`）＝例题块结束，退出状态。两种都不是「例题内正文」，先于此处理。
+      if (/^###\s/.test(ln)) {
+        if (inEx && new RegExp('^###\\s*(?:' + EX_MODS + '|图)\\s*$').test(ln)) {
+          issues.push({ level: SUSPECT, rule: 'S23', line: i + 1, msg: '例题内部用了标题（' + ln.trim().slice(0, 12) + '）——目录里例题只到「题」这一级；例题内不许有任何标题，模块用独占一行的加粗标签（如 **题干**），其余内容并入正文' });
+        }
+        inEx = false; return;
+      }
+      // 例题块内 `####` 标题——按新体例一律判 HARD（例题内不该有任何标题）。
+      if (inEx && /^####\s/.test(ln))
+        issues.push({ level: SUSPECT, rule: 'S23', line: i + 1, msg: '例题内部用了标题（' + ln.trim().slice(0, 12) + '）——目录里例题只到「题」这一级；例题内不许有任何标题，模块用独占一行的加粗标签（如 **题干**），其余内容并入正文' });
     });
   }
 
@@ -199,32 +244,141 @@ for (const file of files) {
   }
 
 
-  // 25) 成品正文不得展示写作提示标签（WARN）；**例题块内不适用**——题干/综合思路/答题步骤/答案/易错
-  // 是解题的产出结构，用户明确保留。
+  // 25) 成品正文不得展示写作提示标签（**SUSPECT [S25]**，2026-12-18 由 HARD 降级）；**例题块内不适用**——
+  // 题干/综合思路/答题步骤/答案/易错是解题的产出结构，用户明确保留。
+  // 2026-12-08 实测漏网：旧判据只认「**加粗**+冒号」，而真实成品写的是纯文本「一句话定位：」「承接上文，」「大白话：」。
   {
-    const LABELS = '一句话定位|承接上文|核心定义|直觉类比|正例|非例|易混对比|怎么用|考点信号|边界';
+    const LABELS = '一句话定位|承接上文|核心定义|直觉类比|大白话|正例|非例|易混对比|怎么用|考点信号|边界';
     let inEx = false;
     lines.forEach((ln, i) => {
       if (/^##\s/.test(ln)) inEx = false;
       else if (/^###\s*例题/.test(ln)) inEx = true;
       else if (inEx && /^###\s/.test(ln)) inEx = false; // 例题块之后的 ### 正文：豁免必须结束
       if (inEx) return;
-      const bold = ln.match(/^\*\*(一句话定位|承接上文|核心定义[^*]*|直觉类比|正例|非例|易混对比|怎么用|易错[^*]*|考点信号|边界)[^*]*\*\*\s*[：:]/);
+      const bold = ln.match(new RegExp('^\\*\\*(' + LABELS + ')[^*]*\\*\\*\\s*[：:]'));
       const head = ln.match(new RegExp('^#{2,4}\\s*(' + LABELS + ')\\s*$'));
-      if (bold || head) issues.push({ level: 'WARN', line: i + 1, msg: `成品出现写作提示标签「${(bold || head)[1]}」——内容要留、标签要去（见 cs-res-synth「呈现方式」）；例题块内的分节不受此限` });
+      const plain = ln.match(new RegExp('^(?:[-*]\\s*)?(' + LABELS + ')\\s*[：:]'));
+      const connect = ln.match(/^(?:[-*]\s*)?承接上文\s*[：:，,。]/);
+      const hit = bold || head || plain || connect;
+      const label = (hit && hit[1]) || '承接上文';
+      if (hit) issues.push({ level: SUSPECT, rule: 'S25', line: i + 1, msg: `疑似写作提示标签「${label}」——内容要留、标签要去（见 cs-res-synth「呈现方式」）；例题块内的分节不受此限` });
     });
   }
 
+  // 47) 纯文本公式（WARN，首轮校准）：例题的「答题步骤/答案」段里出现 `X = …` 却没有 `$`、也不是表格
+  //     ——资料线不是作业线，公式要能渲染（cs-res-solve 已要求 LaTeX）。散文句（「CPI 越高越慢」）不算。
+  {
+    let inEx = false, sect = '', fence = false;
+    let plain = [], weird = [];
+    lines.forEach((ln, i) => {
+      // 代码围栏内的 `=` 是代码不是算式：SQL 的 `WHERE name = 'x'`、C 的 `i = 0` 都不该被要求 LaTeX
+      // （2026-12-14 数据库原理实测 36 行命中里 27 行在围栏内、7 行在行内代码里，真算式 0 条）。
+      if (/^\s*```/.test(ln)) { fence = !fence; return; }
+      if (/^##\s/.test(ln)) { inEx = false; sect = ''; }
+      else if (/^###\s*例题/.test(ln)) inEx = true;
+      else if (inEx && /^###\s/.test(ln)) inEx = false;
+      // 围栏内先别 return：反例判据（围栏里出现数学公式）要能看见围栏内的行
+      if (!inEx) return;
+      const h = isExMod(ln) ? [ln, ln.replace(/\*/g, '').trim()] : null;
+      if (h) { sect = h[1]; return; }
+      if (!/答案|步骤/.test(sect)) return;
+      if (/^\s*\|/.test(ln) || ln.includes('$') || !ln.trim()) return;
+      if (fence) { if (/[\^_]|\\[a-zA-Z]+|×|÷|∑|∫/.test(ln) && !/\b(SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|CREATE)\b/.test(ln)) weird.push(i + 1); return; }
+      // 整行是 SQL/代码（反引号包住的关系式、编号项直接以行内代码起头）不算纯文本公式
+      // 剥掉行内代码再判：`WHERE a = b` 里的等号是代码（SQL 谓词），不是要给读者看的关系式
+      // （2026-12-14 实测：`'M'` 与 `a = b` 分别包在反引号里，配对正则跨不过中文分隔，须整段剥离）
+      const bare = ln.replace(/`[^`]*`/g, '')
+      if (/[=＝]/.test(bare) && /[A-Za-z0-9)\]}]\s*[=＝]\s*/.test(bare)) plain.push(i + 1);
+    });
+    if (plain.length) issues.push({ level: 'WARN', line: plain[0], msg: `例题算式未用 LaTeX（${plain.length} 行，如「X = …」）——资料线要能渲染，改 \$…\$` });
+    if (weird.length) issues.push({ level: 'WARN', line: weird[0], msg: `代码围栏里出现数学公式（${weird.length} 行）——公式改 \$…\$ / \$\$…\$\$，围栏只留代码` });
+  }
+
+  // 49) 考点清单块覆盖（HARD，2026-12-14）：跨块汇总件必须覆盖每一个成品块。
+  //     人工智能导论Ⅰ 实测：6 块只汇总 4 块（缺 03/05），A 级 148→60，而规则 25/42 都不看块覆盖 → HARD 0 假绿。
+  {
+    const list = files.find((f) => path.basename(f) === '考点清单.md')
+    if (list && path.basename(file) === '考点清单.md') {
+      const blocks = files.map((f) => path.basename(f)).filter((b) => /^\d\d-.+\.md$/.test(b) && !/^00-/.test(b))
+      const txt = fs.readFileSync(list, 'utf8')
+      // 只对「按块标记」的清单机械核覆盖（`**B1（01-…）**`）。按章节标题组织的清单（数据库原理式
+      // 「第一章…第八章」）与块不是 1:1，机械判不了覆盖，只记 INFO 不误杀（2026-12-14 实测）。
+      const marker = /\*\*B\d+（(\d\d)-/g
+      const marked = new Set([...txt.matchAll(marker)].map((m) => m[1]))
+      if (marked.size) {
+        const missing = blocks.filter((b) => !marked.has(b.slice(0, 2)))
+        if (missing.length) issues.push({ level: 'HARD', line: null, msg: `考点清单缺 ${missing.length}/${blocks.length} 块：${missing.map((b) => b.slice(0, 2)).join('、')}——跨块汇总必须每块都有小节（缺块＝该块 A 级考点不在清单里）` })
+      } else if (blocks.length > 1) {
+        issues.push({ level: 'INFO', line: null, msg: `考点清单未按块标记（**B<n>（NN-…）**），覆盖无法机械核——请协调按 _meta/考点清单-<块>.md 逐块对账` })
+      }
+    }
+  }
+
+  // 50) 机械替换残留（SUSPECT [S50]，2026-12-18 由 HARD 降级）：为满足「成品零页码」对正文做了字符级替换，
+  //     把数学符号/专名里的字母 p 换成「见块内」（`f(见块内 )`、`Metro见块内 olis`）——符号与专名断裂。
+  //     零页码只删「来源/页注」整句，不许改正文符号。
+  {
+    const hits = []
+    lines.forEach((ln, i) => {
+      if (/[A-Za-z0-9（(/]见块内|见块内\s*[（(]/.test(ln)) hits.push(i + 1)
+    })
+    if (hits.length) issues.push({ level: SUSPECT, rule: 'S50', line: hits[0], msg: `疑似机械替换残留 ${hits.length} 处（「见块内」贴在字母/括号上）——页码整句删除，不改数学符号与专名: 行 ${hits.slice(0, 5).join(',')}` })
+  }
+
+  // 51) 块公式不得粘在段落文字上（HARD，2026-12-15）：`$$…$$` 行紧贴**普通文字段落行**时，
+  //     CommonMark 判为段落懒延续——公式不按数学渲染，以原始 `$$…$$` 文本出现在段落里。
+  //     人工智能导论Ⅰ 实测：05 块两道「合式公式→子句集」例题答题步骤 1–7，说明行紧贴缩进
+  //     `$$` 行，20 处公式全部不渲染；03 块 1 处。修复＝说明行与公式之间补空行。
+  //     **合法、不判**：相邻块公式连写；标题/表格/分隔线后紧跟公式；列表项内的续行公式
+  //     （上一行以冒号结尾的说明句除外——那正是要判的形态，数据库原理/人工智能导论Ⅰ 同型）。
+  {
+    // 列表说明行（`1. 消去…：`）也是段落文字：它紧贴公式同样触发懒延续
+    const isTextPara = (l) => l.trim() !== '' && !/^\s*(#{1,6}\s|\||>|```|\$\$|<|[-*_]{3,})/.test(l)
+    const glued = (idx) => idx >= 0 && idx < lines.length && isTextPara(lines[idx])
+    const bad = []
+    let inBlock = false
+    lines.forEach((ln, i) => {
+      if (/^\s*\$\$\s*$/.test(ln)) {
+        if (!inBlock) { if (glued(i - 1)) bad.push(i + 1); inBlock = true }
+        else { if (glued(i + 1)) bad.push(i + 2); inBlock = false }
+      } else if (/^\s*\$\$.+\$\$\s*$/.test(ln)) {
+        if (glued(i - 1)) bad.push(i + 1)
+        if (glued(i + 1)) bad.push(i + 2)
+      }
+    })
+    if (bad.length) issues.push({ level: 'HARD', line: bad[0], msg: `块公式粘在段落文字上 ${bad.length} 处——$$ 行与说明文字之间必须空行，否则按段落懒延续渲染、公式不显示: 行 ${[...new Set(bad)].slice(0, 6).join(',')}` })
+  }
+
+  // 52) 图路径必须是图片语法（HARD，2026-12-15 数字图像处理）：`figures/<名>.png` 以反引号/裸文本出现、
+  //     不在 `![...](…)` 里 → 渲染器当普通文字，整块图一张都不显示。规则28 只认 `](...)` 语法，反引号路径漏网。
+  //     合法（不判）：`![图注](figures/x.png)`；figures/INDEX.md 不在 files 里（只扫根 md），其路径无 `figures/` 前缀。
+  {
+    const bad = []
+    lines.forEach((ln, i) => {
+      // 本行所有图片语法里 figures/ 路径的区间，先扣掉
+      const covered = []
+      for (const m of ln.matchAll(/!\[[^\n]*?\]\(([^)\s]*figures\/[^)\s]+)(?:\s+"[^"]*")?\)/g)) {
+        const a = m.index + m[0].indexOf(m[1]); covered.push([a, a + m[1].length])
+      }
+      for (const m of ln.matchAll(/figures\/[\w.-]+\.(?:png|jpe?g|svg|webp|gif)/gi)) {
+        const a = m.index, b = a + m[0].length
+        if (covered.some(([x, y]) => a >= x && b <= y)) continue
+        bad.push(i + 1); break
+      }
+    })
+    if (bad.length) issues.push({ level: 'HARD', line: bad[0], msg: `图路径写成文本/反引号（${bad.length} 行）——\`figures/xxx.png\` 不会渲染，必须写成图片语法 ![图注](figures/xxx.png): 行 ${[...new Set(bad)].slice(0, 8).join(',')}` })
+  }
+
+  // 48) 溯源属过程产物（HARD）：`溯源与缺口.md` 不得出现在成品目录（应在 `_meta/`）。
+  if (files.some((f) => /^溯源与缺口\.md$/.test(path.basename(f))))
+    issues.push({ level: 'HARD', line: null, msg: '成品目录含「溯源与缺口.md」——它是过程产物，应移入 _meta/（页码映射同理）' });
+
+
 
   // 26) 标题紧贴上段（WARN）：`##`–`####` 前一行非空，读起来是粘在上一段末尾。
-  // 例题块内豁免：`### 题 N` 下紧跟 `#### 题干…` 是解题产出的固定布局（与规则 25 同一豁免）。
   {
-    let inEx26 = false;
     lines.forEach((ln, i) => {
-      if (/^##\s/.test(ln)) inEx26 = false;
-      else if (/^###\s*例题/.test(ln) || /^###\s*题(\s|\d)/.test(ln) || /^\*\*(?:例题|习题|题)/.test(ln)) inEx26 = true;
-      else if (inEx26 && /^###\s/.test(ln)) inEx26 = false;
-      if (inEx26) return;
+      // 2026-12-15 起例题内部没有标题，无需豁免；`### 例题：…` 自身照常受「标题前留空行」判定。
       if (i > 0 && /^#{2,4}\s/.test(ln) && lines[i - 1].trim()) issues.push({ level: 'WARN', line: i + 1, msg: `「${ln.trim().slice(0, 24)}」紧贴上一段——标题前留一行空行` });
     });
   }
@@ -254,7 +408,7 @@ for (const file of files) {
   // 28) 图引用必须存在（HARD）：md 里 `](figures/…)` 或 `![](...)` 的相对路径要能解析
   {
     const dir = path.dirname(file);
-    const re = /!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+    const re = /!?\[[^\n]*?\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
     let m;
     while ((m = re.exec(s))) {
       const href = m[1];
@@ -269,7 +423,7 @@ for (const file of files) {
   // 29) 图选材（WARN，未校准）：图宽超限 / 同节图表重复表达（整页比例判据已删：4:3 课件的合法裁图也≈4:3，实测 12/19 误报；段落按 ##–#### 切，例题里"题干图+答题步骤数值表"分属不同 #### 子节＝分层不误报）
   {
     const dir = path.dirname(file);
-    const imgRe = /!?\[[^\]]*\]\(([^)\s]+\.(?:png|jpe?g|webp))(?:\s+"[^"]*")?\)/gi;
+    const imgRe = /!?\[[^\n]*?\]\(([^)\s]+\.(?:png|jpe?g|webp))(?:\s+"[^"]*")?\)/gi;
     const figs = [];
     let m2;
     while ((m2 = imgRe.exec(s))) {
@@ -284,7 +438,8 @@ for (const file of files) {
     }
     // 同节（##–#### 区间）内既有 ≥3 行表格又有图 → 重复表达（按 #### 子节切：例题题干图与答题步骤数值表分属两子节，不算同节）
     if (figs.length) {
-      const heads = [...s.matchAll(/^#{2,4}\s+\S/gm)].map((x) => x.index);
+      // 段落边界＝各级标题 ＋ 例题模块标签行（2026-12-15 起模块是加粗标签，不再是 ####）
+      const heads = [...s.matchAll(new RegExp('^#{2,4}\\s+\\S|^\\s*\\*\\*(?:' + EX_MODS + ')\\*\\*\\s*$', 'gm'))].map((x) => x.index);
       const bounds = [...heads, s.length];
       for (let k = 0; k < bounds.length - 1; k++) {
         const seg = s.slice(bounds[k], bounds[k + 1]);
@@ -360,7 +515,7 @@ for (const file of files) {
   // 33) 图额与体积（WARN，未校准）：单文件 >8 张图；figures/ 目录 >8MB
   {
     const dir = path.dirname(file)
-    const imgs = [...s.matchAll(/!?\[[^\]]*\]\(([^)\s]+\.(?:png|jpe?g|webp|gif))(?:\s+"[^"]*")?\)/gi)].map((m) => m[1])
+    const imgs = [...s.matchAll(/!?\[[^\n]*?\]\(([^)\s]+\.(?:png|jpe?g|webp|gif))(?:\s+"[^"]*")?\)/gi)].map((m) => m[1])
     if (imgs.length > 8)
       issues.push({ level: 'WARN', line: null, msg: `本文件引用 ${imgs.length} 张图（>8）——超额按考点权重砍：先砍 C 级背景图、再砍与表重复的` })
     if (!warnedDirs.has(dir)) {
@@ -395,10 +550,10 @@ for (const file of files) {
         const f = (cells[0] || '').replace(/`/g, '')
         if (!f || /^[-:\s]+$/.test(f) || f === '文件') continue
         const where = cells[2] || ''
-        if (!/他块|本块未引用|未引用/.test(where)) continue
+        if (!/他块|本块未引用|未引用|待登记/.test(where)) continue
         if (body.includes(f)) bad.push(f)
       }
-      if (bad.length) issues.push({ level: 'WARN', line: null, msg: `figures/INDEX.md 有 ${bad.length} 行写「他块/未引用」但这些图其实被本目录成品引用（登记失真）：${bad.slice(0, 5).join('、')}${bad.length > 5 ? ' …' : ''}` })
+      if (bad.length) issues.push({ level: 'WARN', line: null, msg: `figures/INDEX.md 有 ${bad.length} 行写「他块/未引用/待登记」但这些图其实被本目录成品引用（登记失真）：${bad.slice(0, 5).join('、')}${bad.length > 5 ? ' …' : ''}` })
     }
   }
 
@@ -435,16 +590,16 @@ for (const file of files) {
     }
   }
 
-  // 35) 例题步骤图贴位（WARN，未校准）：只查 `#### 答题步骤` 里的图要挨着「第 n 步」；
+  // 35) 例题步骤图贴位（WARN，未校准）：只查 `**答题步骤**` 段里的图要挨着「第 n 步」（模块为加粗标签，非 #### 标题）；
   //     题干/综合思路/答案里的题面图与整题示意不在此列（实测 6 处误报全是题干图）
   {
     let inExam = false, inStep = false
     lines.forEach((ln, i) => {
       if (/^###\s/.test(ln)) { inExam = /例题/.test(ln); inStep = false }
       else if (/^##\s/.test(ln)) { inExam = false; inStep = false }
-      else if (/^####\s/.test(ln)) inStep = /答题步骤/.test(ln)
+      else if (isExMod(ln) || /^####\s/.test(ln)) inStep = /答题步骤/.test(ln)
       if (!inExam || !inStep) return
-      if (!/!\[[^\]]*\]\([^)]*\.(?:png|jpe?g|webp|gif)/i.test(ln)) return
+      if (!/!\[[^\n]*?\]\([^)]*\.(?:png|jpe?g|webp|gif)/i.test(ln)) return
       const near = lines.slice(Math.max(0, i - 4), i).join('\n')
       if (!/第\s*[0-9一二三四五六七八九十]{1,3}\s*步/.test(near))
         issues.push({ level: 'WARN', line: i + 1, msg: '例题里的图没有挨着「第 n 步」——阶段图应贴到对应步骤之后（整题示意请放 `## 图`）' })
@@ -455,19 +610,20 @@ for (const file of files) {
   {
     lines.forEach((ln, i) => {
       if (/^##\s*图\s*$/.test(ln.trim()))
-        issues.push({ level: 'WARN', line: i + 1, msg: '文件级 `## 图`：图应贴在所属小节或例题块内（例题用 `#### 图`），别在篇末另起图节把图挪走' })
+        issues.push({ level: 'WARN', line: i + 1, msg: '文件级 `## 图`：图应贴在所属小节或例题块内（例题内用加粗标签分节、图直接贴该步正文后），别在篇末另起图节把图挪走' })
     })
   }
 
-  // 38) 题干图额（WARN，未校准）：例题「#### 题干」最多一张题面图；答案/最终图不许塞进题干
+  // 38) 题干图额（WARN，未校准）：例题「**题干**」段最多一张题面图（模块为加粗标签，非 #### 标题）；答案/最终图不许塞进题干
   {
     const blocks = s.split(/^###\s+/m)
     let offset = 0
     for (const b of blocks) {
       if (!/^例题/.test(b)) { offset += b.length; continue }
-      const m = b.match(/####\s*题干([\s\S]*?)(?=####|$)/)
+      // 名单刻意缺「题干」——这里找的是题干段的**结束边界**，把题干自己算进去就切不出内容；故不与 EX_MODS 合并。
+      const m = b.match(/(?:\*\*题干\*\*|####\s*题干)([\s\S]*?)(?=\*\*(?:综合思路|答题步骤|答案|易错)\*\*|####|$)/)
       if (m) {
-        const n = (m[1].match(/!\[[^\]]*\]\([^)]*\.(?:png|jpe?g|webp|gif)/gi) || []).length
+        const n = (m[1].match(/!\[[^\n]*?\]\([^)]*\.(?:png|jpe?g|webp|gif)/gi) || []).length
         if (n > 1) issues.push({ level: 'WARN', line: null, msg: `例题题干里有 ${n} 张图（应≤1：一张题面图；最终/答案图放答案节或最后一步）` })
       }
       offset += b.length
@@ -526,6 +682,7 @@ for (const file of files) {
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i];
       if (isHead(l)) { flush(); inQ = true; start = i; hasAns = hasSteps = isShort = false; }
+      // 名单含「答题要点」——这是解题回执的分节名，比成品五模块多一个，故不与 EX_MODS 合并。
       else if (inQ && /^#{2,4}\s/.test(l) && !/^#{2,4}\s*(题干|综合思路|答题步骤|答题要点|答案|易错)\s*[（(]?/.test(l)) { flush(); inQ = false; continue; }
       if (!inQ) continue;
       if (isAnswer(l)) hasAns = true;
@@ -648,9 +805,12 @@ for (const file of files) {
   }
 
   // 17) 块首导航齐（软）：含单元的文件必须有 块全景 / 学习路径（命名统一，旧名「块结构图」不合规）
-  // 范围＝**块成品**（判据用「## 页码对照表」，块成品必须有它、规则 30 硬查）；
-  // 合并件（考点清单/术语表/溯源与缺口）与 00 导览不是块，要求块首三件是误报——实测 考点清单.md 被报 2 条。
-  if (lines.some(l => isSection(l)) && /^##\s*页码对照表\s*$/m.test(s)) {
+  // 范围＝**块成品**。旧判据借「## 页码对照表」认块（块成品必须带页码表）——2026-12-08 页码表从成品移除后，
+  // 该借据随之失效（否则规则 17 恒不触发）。改用块的内禀特征认块：00 导览与合并件没有编号节，
+  // 00 导览另有「课程全景」标题，两者都排除。
+  const isOverview = /^#\s*.*课程全景|^##\s*课程全景/.test(s);
+  const isMerged = /^#\s*(考点清单|术语表|溯源与缺口)/m.test(s);
+  if (!isOverview && !isMerged && lines.some(l => isSection(l))) {
     if (!/^##\s*块全景\s*$/m.test(s)) issues.push({ level: 'WARN', line: null, msg: '缺「## 块全景」导航节（块首三件之一；旧名「块结构图」请改名）' });
     if (!/^##\s*学习路径\s*$/m.test(s)) issues.push({ level: 'WARN', line: null, msg: '缺「## 学习路径」导航节（块首三件之一：先学什么再学什么）' });
   }
@@ -700,7 +860,7 @@ for (const file of files) {
 
   // 20) 同一二级节「直属」的易错形态必须一致（硬）
   //     只在**同一个 ## 节内、且不被 ### 子节包裹**的行之间比较：
-  //     单元级的 `**易错**` 与「### 例题」内部的 `#### 易错` 是**层级跟随**，不是体例漂移——
+  //     单元级的 `**易错**` 与「### 例题」内部的 `**易错**` 标签都是加粗形态（2026-12-15 例题体例），例题意错在子节内不计——
   //     首版把两者放一起比，在真实成品上误杀 3 个文件（审计 P0 指出）。
   {
     const mixed = [];
@@ -716,7 +876,7 @@ for (const file of files) {
     }
     for (const c of secs) if (c.bold > 0 && c.head > 0) mixed.push(`L${c.line}「${c.title}」`);
     if (mixed.length) {
-      issues.push({ level: 'HARD', line: null, msg: `同一节内「易错」形态混用（**易错** 与 ####/### 易错）：${mixed.slice(0, 3).join('；')}（体例键须统一；例题内部的 #### 属层级跟随，不计）` });
+      issues.push({ level: 'HARD', line: null, msg: `同一节内「易错」形态混用（**易错** 与 ####/### 易错）：${mixed.slice(0, 3).join('；')}（体例键须统一；例题内部的易错标签属层级跟随，不计）` });
     }
   }
 
@@ -737,7 +897,9 @@ for (const file of files) {
     const jumps = [];
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i];
-      if (/^#{2,4}\s/.test(l)) { inSteps = /^#{2,4}\s*答题步骤/.test(l); expect = 0; continue; }
+      // 2026-12-15：例题模块改加粗标签后，`**答题步骤**` 不是标题——旧写法只看 `^#{2,4}` 会漏，规则静默失效。
+      // 标题分支兼认两种体例（旧 #### / 新 **答题步骤**）；模块标签切换时同样重置 expect。
+      if (/^#{2,4}\s/.test(l) || isExMod(l)) { inSteps = /答题步骤/.test(l); expect = 0; continue; }
       if (!inSteps) continue;
       const m = l.match(/^\s*(\d+)[.、)]\s+\S/);
       if (!m) continue;
@@ -771,10 +933,33 @@ for (const file of files) {
     if (hits.length) issues.push({ level: 'WARN', line: hits[0], msg: `裸 \`*\`（如 A*B）会被 Markdown 当强调、渲染成斜体/变色（${hits.length} 行：L${hits.slice(0, 5).join('/L')}${hits.length > 5 ? ' …' : ''}）——运算式用 \`$…$\` 包住或乘号用 \`×\`` });
   }
 
-  const hard = issues.filter(x => x.level === 'HARD').length;
-  const info = issues.filter(x => x.level === 'INFO').length;
-  hardTotal += hard; warnTotal += issues.length - hard - info; infoTotal += info;
-  report.push({ file: n, hard, warn: issues.length - hard - info, info, issues });
+  // SUSPECT 按稳定 rule ID 聚合（2026-12-18 审计 P1：不许从 msg 反推类别——标签/标题不同就分家）。
+  // 每个 push 点显式带 rule: 'S1'|'S23'|'S25'|'S46'|'S50'；HARD/WARN/INFO 不聚合。
+  const aggregated = [];
+  const suspectGroups = new Map();
+  for (const it of issues) {
+    if (it.level !== SUSPECT) { aggregated.push(it); continue; }
+    const key = it.rule || 'S?'; // 稳定 ID；无 rule 的 SUSPECT 归 S? 暴露出来，别静默
+    if (suspectGroups.has(key)) {
+      const g = suspectGroups.get(key);
+      g.lines.push(it.line); g.count++;
+    } else {
+      const g = { ...it, lines: [it.line], count: 1 };
+      suspectGroups.set(key, g); aggregated.push(g);
+    }
+  }
+  for (const g of suspectGroups.values()) {
+    if (g.count <= 1) continue; // 单条（规则46/50 本就自带行号表）原样保留，别把「N 处」和行号吃掉
+    const nums = [...new Set(g.lines.filter(x => x != null))];
+    const suffix = ` 共 ${g.count} 行${nums.length ? '（L' + nums.slice(0, 8).join('/L') + (nums.length > 8 ? ' …' : '') + '）' : ''}`;
+    g.msg = g.msg.trim() + suffix;
+  }
+  const hard = aggregated.filter(x => x.level === 'HARD').length;
+  const suspect = aggregated.filter(x => x.level === SUSPECT).length;
+  const info = aggregated.filter(x => x.level === 'INFO').length;
+  const warn = aggregated.length - hard - suspect - info;
+  hardTotal += hard; suspectTotal += suspect; warnTotal += warn; infoTotal += info;
+  report.push({ file: n, hard, suspect, warn, info, issues: aggregated });
 }
 
 
@@ -932,15 +1117,17 @@ if (st.isDirectory() && files.length > 1) {
   }
 }
 
-if (asJson) { console.log(JSON.stringify({ target, files: report.length, hardTotal, warnTotal, infoTotal, report }, null, 2)); }
+if (asJson) { console.log(JSON.stringify({ target, files: report.length, hardTotal, suspectTotal, warnTotal, infoTotal, report }, null, 2)); }
 else {
   for (const r of report) {
     const tag = r.hard ? `HARD×${r.hard}` : 'HARD 0';
+    const stag = r.suspect ? ` | SUSPECT×${r.suspect}` : '';
     const itag = r.info ? ` | INFO×${r.info}` : '';
-    console.log(`\n■ ${r.file}  [${tag} | WARN×${r.warn}${itag}]`);
-    for (const it of r.issues) console.log(`  ${it.level === 'HARD' ? '✗' : it.level === 'INFO' ? 'ℹ' : '·'} L${it.line ?? '-'} ${it.msg}${it.excerpt ? '  « ' + it.excerpt + ' »' : ''}`);
+    console.log(`\n■ ${r.file}  [${tag}${stag} | WARN×${r.warn}${itag}]`);
+    for (const it of r.issues) console.log(`  ${it.level === 'HARD' ? '✗' : it.level === SUSPECT ? '?' : it.level === 'INFO' ? 'ℹ' : '·'}${it.rule ? ' [' + it.rule + ']' : ''} L${it.line ?? '-'} ${it.msg}${it.excerpt ? '  « ' + it.excerpt + ' »' : ''}`);
     if (!r.issues.length) console.log('  ✓ 无问题');
   }
-  console.log(`\n==== 合计: 文件 ${report.length} | HARD ${hardTotal} | WARN ${warnTotal}${infoTotal ? ` | INFO ${infoTotal}（不计入 PASS 判定）` : ''} → ${hardTotal ? 'FAIL（有硬问题，不得交付）' : 'PASS（无硬问题）'} ====`);
+  const st = suspectTotal ? ` | SUSPECT ${suspectTotal}（不计入 PASS 判定，交复核逐条做实）` : '';
+  console.log(`\n==== 合计: 文件 ${report.length} | HARD ${hardTotal}${st} | WARN ${warnTotal}${infoTotal ? ` | INFO ${infoTotal}（不计入 PASS 判定）` : ''} → ${hardTotal ? 'FAIL（有硬问题，不得交付）' : 'PASS（无硬问题）'} ====`);
 }
 process.exit(hardTotal ? 1 : 0);

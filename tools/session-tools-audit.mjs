@@ -18,12 +18,13 @@ import { readFileSync, readdirSync, existsSync, statSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { isMain } from './lib/is-main.mjs';
 
-const DSH_ROOT = process.env.DSH_ROOT ?? join(process.env.HOME ?? '', '.npm-global/lib/node_modules/@deepseek-ai/dsh');
+const DSH_ROOT = '/home/blorg/.npm-global/lib/node_modules/@deepseek-ai/dsh';
 const PROFILE = 'web';
 const SESSIONS_BASE = join(process.env.HOME, '.dsh/sessions');
 
-const CONTROL_TOOLS = new Set(['list_agents', 'send_message', 'interrupt_agent', 'list_subagent_models']);
+const CONTROL_TOOLS = new Set(['list_agents', 'send_message', 'interrupt_agent', 'list_subagent_models', 'wait_agent']);
 
 /** 委派行可能嵌在 group 行（`name: cordis:group` + `config: [...]`）里，递归找。 */
 function findDelegationRow(rows) {
@@ -154,6 +155,6 @@ function main(argv) {
   return failed > 0 ? 1 : 0;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   process.exitCode = main(process.argv.slice(2));
 }

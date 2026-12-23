@@ -9,6 +9,8 @@
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { symlinkSync, rmSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const run = () => spawnSync(process.execPath, [join(here, 'session-tools-audit.mjs'), '--fixtures', join(here, 'fixtures')], { encoding: 'utf8' });
@@ -29,6 +31,21 @@ check('worker-ok 用 subagent_verify 通过', /PASS\s+worker-ok\s+preset=cs-hw-w
 check('非 cs 预设跳过不报错', /PASS\s+host-default.*非 cs 预设/.test(out));
 check('无回合会话 SKIP', /SKIP\s+.*no-turn\.jsonl/.test(out));
 check('汇总计数正确（4 可审 / 1 不符）', /4 个可审计会话，1 个与声明不符/.test(out));
+
+// 静默假绿守卫（2026-12-19 审计 P1）：经 profile 符号链接调用时，isMain 为 false →
+// main() 不执行 → exit 0 且零输出。公共 isMain 用 realpath 兜底后链接调用须照常审计。
+{
+  const dir = mkdtempSync(join(tmpdir(), 'sta-link-'));
+  const link = join(dir, 'session-tools-audit.mjs');
+  try {
+    symlinkSync(join(here, 'session-tools-audit.mjs'), link);
+    const lr = spawnSync(process.execPath, [link, '--fixtures', join(here, 'fixtures')], { encoding: 'utf8' });
+    const lout = `${lr.stdout}${lr.stderr}`;
+    check('符号链接调用仍执行主流程（静默假绿守卫）', lr.status === 1 && /cs-bad/.test(lout), `status=${lr.status}, out=${lout.slice(0, 120)}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 console.log(`\nsession-tools-audit: ${pass}/${pass + fail} assertions passed`);
 process.exit(fail === 0 ? 0 : 1);

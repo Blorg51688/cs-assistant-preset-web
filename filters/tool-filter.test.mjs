@@ -29,7 +29,7 @@ const HOST = [
   'browser_get_text', 'browser_list_tabs', 'browser_wait', 'browser_follow_tab',
   'browser_open_tab', 'browser_type', 'browser_press', 'browser_scroll',
   'browser_evaluate', 'browser_close_tab', 'browser_back', 'browser_forward', 'browser_reload',
-  // fs 工具家族（预设挂在 tool-fs；read_image 与 read 同属 fs，可被 DENY 单独摘掉）
+  // fs 继承层样本：预设自有的 fs 不受此处的 deny 影响。复核还需过滤可能继承的 write/edit。
   'read', 'write', 'edit', 'glob', 'grep', 'read_image',
   // mineru 家族（2026-11-27 实测：别的预设挂载后，工具会出现在没挂它的预设面前）
   'read_pdf', 'async_parse_pdf',
@@ -47,6 +47,8 @@ const DEAD_FAMILIES = [
   'plugin_manager', 'present', 'job_list', 'job_output',
   'subagent', 'subagent_fork',
 ]
+
+const OPENBOOK_PRESETS = ['cs-ob-coord', 'cs-ob-plan', 'cs-ob-write', 'cs-ob-verify', 'cs-ob-planverify', 'cs-ob-grade']
 
 function makeAgent({ id, presetId, restrictable }) {
   const calls = []
@@ -349,7 +351,7 @@ for (const pid of ['standard', 'root-planner', 'cordis', 'ptc']) {
 //   造一个「假设这些也进了继承层」的样本；若 DENY 里还残留 word_/excel_/ppt_/web_/workflow/
 //   schedule_/plugin_manager/job_/present/subagent* 等条目，就会被禁 → 断言失败。
 //   正确状态：这些家族由各预设 plugins: 按需挂载，DENY 里一个都不出现。
-for (const pid of ['cs-hw-parse', 'cs-hw-coord', 'cs-hw-worker', 'cs-hw-verify', 'cs-res-coord', 'cs-res-collect', 'cs-res-synth', 'cs-res-verify', 'cs-res-solve', 'cs-res-grade', 'cs-hw-grade', 'cs-dev-audit']) {
+for (const pid of ['cs-hw-parse', 'cs-hw-coord', 'cs-hw-worker', 'cs-hw-verify', 'cs-res-coord', 'cs-res-collect', 'cs-res-synth', 'cs-res-verify', 'cs-res-solve', 'cs-res-grade', 'cs-hw-grade', 'cs-dev-audit', ...OPENBOOK_PRESETS]) {
   const host = [...HOST, ...DEAD_FAMILIES]
   const agent = run(pid, host)
   const deny = agent.calls.length ? agent.calls[0].deny : []
@@ -444,4 +446,47 @@ for (const pid of ['cs-hw-parse', 'cs-hw-coord', 'cs-hw-worker', 'cs-hw-verify',
   }
 }
 
-console.log('tool-filter: 24/24 scenarios passed')
+// ── 场景 25：开卷线禁浏览器和无关宿主工具，复核与评估过滤继承的文件写工具 ──
+{
+  const prefixes = ['browser_', 'deck_', 'session_', 'terminal_', 'anysearch_']
+  const exact = ['suggest_next_steps', 'read_pdf', 'async_parse_pdf']
+  const common = HOST.filter((name) => exact.includes(name) || prefixes.some((prefix) => name.startsWith(prefix)))
+
+  for (const pid of OPENBOOK_PRESETS) {
+    const agent = run(pid)
+    assert.equal(agent.calls.length, 1, `${pid} 必须上锁`)
+    // 规划不读图（审计 P1）；复核与评估额外挡宿主层 write/edit。
+    const extra = pid === 'cs-ob-plan' ? ['read_image']
+      : ['cs-ob-verify', 'cs-ob-planverify', 'cs-ob-grade'].includes(pid) ? ['write', 'edit'] : []
+    const expected = [...common, ...extra]
+    assert.deepEqual(agent.calls[0].deny, expected.sort(), `${pid} 的宿主工具裁剪必须符合本地生产边界`)
+  }
+}
+
+// ── 场景 26：开卷预设自有工具仍可用，继承层限制实际生效 ──
+for (const [presetId, own, blocked] of [
+  // coord 2026-12-13 挂 ask_user：手动模式的用户决策只走结构化问卷（不列路径清单/日志）。
+  ['cs-ob-coord', ['bash', 'ask_user_question', 'subagent_obplan', 'subagent_obwrite', 'subagent_obverify'], ['browser_snapshot']],
+  ['cs-ob-verify', ['bash'], ['browser_snapshot', 'write', 'edit']],
+  ['cs-ob-planverify', ['bash'], ['browser_snapshot', 'write', 'edit']],
+  ['cs-ob-grade', ['bash'], ['browser_snapshot', 'write', 'edit', 'read_pdf', 'async_parse_pdf']],
+]) {
+  const visible = new Map([...HOST, ...own].map((name) => [name, {}]))
+  const agent = makeAgent({ id: 'ob', presetId, restrictable: HOST })
+  agent.tools.view = () => ({ restrictableNames: new Set(HOST), visible })
+  agent.tools.restrict = ({ deny }) => { for (const name of deny) visible.delete(name) }
+  const scopedLogs = { info: [], warn: [] }
+  const ctx = makeCtx({ presetId, tools: agent.tools, logs: scopedLogs })
+  apply(ctx)
+  ctx.emit('agent/created', { agent })
+
+  for (const name of [...own, 'read', 'read_image', 'glob', 'grep']) {
+    assert.equal(visible.has(name), true, `${presetId} 必须保留 ${name}`)
+  }
+  for (const name of blocked) {
+    assert.equal(visible.has(name), false, `${presetId} 不应看见继承的 ${name}`)
+  }
+  assert.equal(scopedLogs.warn.length, 0, `${presetId} 上锁后无可见性告警`)
+}
+
+console.log('tool-filter: 27/27 scenarios passed')

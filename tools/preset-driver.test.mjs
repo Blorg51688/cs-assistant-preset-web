@@ -12,14 +12,19 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import assert from 'node:assert/strict'
+import { fileURLToPath } from 'node:url'
+import { spawnSync } from 'node:child_process'
 
 let pass = 0
 const t = (name, fn) => { try { fn(); pass++; console.log(`  ok  ${name}`) } catch (e) { console.error(`  FAIL ${name}\n    ${e.message}`); process.exitCode = 1 } }
+// 异步用例必须 await 断言后才计数，否则 Promise 里的 assert 抛在计数之后＝假绿。
+const ta = async (name, fn) => { try { await fn(); pass++; console.log(`  ok  ${name}`) } catch (e) { console.error(`  FAIL ${name}\n    ${e.message}`); process.exitCode = 1 } }
 
 // 被测判据从 driver 源码里以纯函数形式导入；driver 未导出时退化为内联断言会假绿，
 // 所以这里显式 require 具名导出（导出缺失即失败）。
 const mod = await import('./preset-driver.mjs').catch(() => ({}))
 const res = await import('./lib/res-line.mjs')
+const er = await import('./lib/entry-route.mjs')
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pdrv-test-'))
 const mk = (rel, content = 'x') => { const p = path.join(tmp, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, content); return p }
@@ -246,6 +251,26 @@ t('会话指标扫描：角色只认 agentPreset、只数 tool/call 行（两条
   assert.equal(b.preset, 'cs-res-synth')
   assert.equal(b.crops, 3, '只数 tool/call 行；结果回显不计')
 
+  // 2026-12-08 实测回归：write/edit 行引述的命令文案不是影像操作（溯源记录里抄一遍重建命令是合法内容）
+  const quoted = [
+    '{"type":"request/header","data":{"header":{"config":{"agentPreset":"cs-res-synth"}}}}',
+    '{"type":"tool/call","data":{"name":"bash","arguments":"{\\"command\\":\\"magick p72hi-72.png -crop 100x100+0+0 crop72.png\\"}"}}',
+    '{"type":"tool/call","data":{"name":"write","arguments":"{\\"content\\":\\"重建：magick p72hi-72.png -crop 1310x690+22+198 crop72b.png（已执行）\\"}"}}',
+    '{"type":"tool/call","data":{"name":"edit","arguments":"{\\"new_string\\":\\"旧文 magick a.png -crop 5x5+0+0 x.png 新文 magick a.png -crop 6x6+0+0 y.png\\"}"}}',
+  ].join('\n')
+  const d = mod.scanSessionMetrics(quoted)
+  assert.equal(d.crops, 1, 'write/edit 引述不计，只数 bash 命令本身')
+  assert.deepEqual(d.cropsByImage, [['p72hi-72.png', 1]], '图名取自实际命令')
+
+  // bash 里非影像段的「-crop」字样（grep 溯源 / printf 调试日志）不算影像操作（2026-12-09 审计 P2）
+  const benign = [
+    '{"type":"request/header","data":{"header":{"config":{"agentPreset":"cs-res-synth"}}}}',
+    '{"type":"tool/call","data":{"name":"bash","arguments":"{\\"command\\":\\"grep -n \'-crop\' /tmp/x.log | head -3\\"}"}}',
+    '{"type":"tool/call","data":{"name":"bash","arguments":"{\\"command\\":\\"printf \\\\"magick a.png -crop 1x1+0+0\\\\" >> /tmp/dbg.log\\"}"}}',
+    '{"type":"tool/call","data":{"name":"bash","arguments":"{\\"command\\":\\"magick a.png -resize 1200x b.png; magick c.png -crop 2x2+0+0 d.png\\"}"}}',
+  ].join('\n')
+  const e = mod.scanSessionMetrics(benign)
+  assert.equal(e.crops, 1, '只数以 magick/convert 起头段里的 -crop；grep/printf 段不计')
   // read_image 只数 tool/call；目录声明/结果里的图名不计
   const ri = [
     '{"type":"request/header","data":{"header":{"config":{"agentPreset":"cs-res-collect"}}}}',
@@ -340,7 +365,11 @@ t('运行记录：init / append / summary 可回放', async () => {
   const { execFileSync } = await import('node:child_process')
   const dir = path.join(tmp, 'queue-log')
   const tool = path.join(import.meta.dirname ?? path.dirname(new URL(import.meta.url).pathname), 'self-drive-log.mjs')
-  execFileSync('node', [tool, 'init', '--dir', dir, '--trigger', '资料线自驱动 模拟测试；不派责任审计'])
+  // init 守卫会按课程名找目录：用自带的临时课程（绝对路径入参，resolveCourses 取末段名），不依赖真实课程资料工作区。
+  const sim = path.join(tmp, '模拟测试')
+  fs.mkdirSync(path.join(sim, '_source'), { recursive: true })
+  fs.writeFileSync(path.join(sim, '_source', 'a.pdf'), 'x')
+  execFileSync('node', [tool, 'init', '--dir', dir, '--trigger', `资料线自驱动 ${sim}；不派责任审计`])
   execFileSync('node', [tool, 'append', '--dir', dir, '--event', JSON.stringify({ event: 'fix.applied', what: '测试' })])
   const sum = execFileSync('node', [tool, 'summary', '--dir', dir, '--json'], { encoding: 'utf8' })
   const rows = JSON.parse(sum)
@@ -350,6 +379,203 @@ t('运行记录：init / append / summary 可回放', async () => {
   assert.equal(rows.at(-1).event, 'fix.applied')
   assert.ok(fs.existsSync(path.join(dir, 'debug.jsonl')))
   assert.ok(!fs.existsSync(path.join(dir, 'state.json')), '记录只留 debug.jsonl 一份')
+})
+
+t('O5 审计：只调 ob-run audit，--single-sheet 透传，exit/JSON 任一红即失败', () => {
+  assert.deepEqual(mod.obAuditArgs('/subject', { singleSheet: false }), ['audit', '--subject', '/subject'])
+  assert.deepEqual(mod.obAuditArgs('/subject', { singleSheet: true }), ['audit', '--subject', '/subject', '--single-sheet'])
+  const ok = mod.obAuditVerdict(0, JSON.stringify({ verdict: 'pass', checks: [{ cmd: 'G3', exit: 0 }, { cmd: 'receipts', ok: true }] }))
+  assert.equal(ok.ok, true)
+  assert.deepEqual(ok.checks.map((c) => [c.cmd, c.exit]), [['G3', 0], ['receipts', 0]])
+  assert.equal(mod.obAuditVerdict(1, '{"verdict":"fail"}').ok, false, 'exit 非 0 即失败')
+  assert.equal(mod.obAuditVerdict(0, '{"verdict":"fail"}').ok, false, 'JSON 明说 fail 时 exit 0 也不假绿')
+  assert.equal(mod.obAuditVerdict(0, 'not json').ok, false, '要求输出 JSON，缺 JSON 也失败')
+  const nullExit = mod.obAuditVerdict(0, '{"checks":[{"cmd":"G3","exit":null}]}')
+  assert.equal(nullExit.checks[0].exit, 1, 'exit:null 不是 0，不许当假绿')
+})
+
+t('收口三分：idle 才进 O5；incomplete / error 立即停机不归档', () => {
+  assert.equal(typeof mod.obStopDecision, 'function')
+  const idle = mod.obStopDecision({ waitReason: 'idle', idle: true, idleStreak: 2 })
+  assert.equal(idle.status, 'idle')
+  assert.equal(idle.okToAudit, true)
+  assert.equal(mod.obStopDecision({ waitReason: 'idle', idle: true, idleStreak: 1 }).status, 'incomplete')
+  assert.equal(mod.obStopDecision({ waitReason: 'input-required', idle: false, idleStreak: 0 }).status, 'incomplete')
+  assert.equal(mod.obStopDecision({ waitReason: 'idle', idle: true, idleStreak: 2, budgetExhausted: true }).okToAudit, false)
+  const err = mod.obStopDecision({ error: 'boom' })
+  assert.equal(err.status, 'error')
+  assert.equal(err.okToAudit, false)
+})
+
+t('开卷入口默认注入「启用debug」，--debug-dir 只写维护侧', () => {
+  const prompt = mod.obPrompt({ subjectDir: '/subject', subjectName: 'X', debugDir: '/tmp/dbg' })
+  assert.match(prompt, /^\/subject\n开卷资料 X，启用debug\n/)
+  assert.doesNotMatch(prompt, /调试目录/)
+  assert.match(prompt, /本轮模式：自驱动（ob-real）/)
+})
+
+t('归档目标：只接受唯一成品目录，不猜最新', () => {
+  const subject = path.join(tmp, 'ob-target')
+  assert.equal(mod.obArchiveTarget(subject).ok, false)
+  mk('ob-target/开卷手册-20261216-1000/开卷手册.pdf', 'x')
+  const one = mod.obArchiveTarget(subject)
+  assert.equal(one.ok, true)
+  assert.equal(path.basename(one.dir), '开卷手册-20261216-1000')
+  mk('ob-target/开卷手册-20261216-1100/开卷手册.pdf', 'y')
+  const two = mod.obArchiveTarget(subject)
+  assert.equal(two.ok, false)
+  assert.match(two.reason, /不猜最新/)
+})
+
+t('收工归档：本轮新成品搬进基线槽，复用同槽且校验不一致不覆盖', () => {
+  assert.equal(typeof mod.archiveObProduct, 'function', 'preset-driver 必须导出 archiveObProduct')
+  const base = path.join(tmp, 'obarchive')
+  const subject = path.join(base, 'subject')
+  const prod = path.join(subject, '开卷手册-20261215-1200')
+  const w = (p, c) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, c) }
+  w(path.join(prod, '开卷手册.pdf'), 'x'.repeat(100))
+  w(path.join(prod, 'sub', 'x.txt'), 'y')
+  const root = path.join(base, 'baselines')
+  const r = mod.archiveObProduct(subject, prod, { baselineRoot: root, queueId: 'q1' })
+  assert.equal(r.ok, true)
+  assert.ok(fs.existsSync(path.join(r.slot, '开卷手册.pdf')))
+  assert.equal(fs.statSync(path.join(r.slot, '开卷手册.pdf')).size, 100)
+  const origin = JSON.parse(fs.readFileSync(path.join(r.slot, '.origin'), 'utf8'))
+  assert.equal(origin.queueId, 'q1')
+  const again = mod.archiveObProduct(subject, prod, { baselineRoot: root, since: 'q2' })
+  assert.equal(again.reused, true, '同槽内容一致应复用不重写')
+  w(path.join(prod, '开卷手册.pdf'), 'z'.repeat(200))
+  const conflict = mod.archiveObProduct(subject, prod, { baselineRoot: root, since: 'q3' })
+  assert.equal(conflict.ok, false, '同槽内容不一致不覆盖')
+  assert.equal(mod.archiveObProduct(subject, null, { baselineRoot: root }).ok, false, '无成品目录不伪装成功')
+})
+
+t('入口路由解析：<provider>/<model> 只在第一个 / 切开', () => {
+  assert.deepEqual(er.parseRoute('magpie/group/role-fast'), { provider: 'magpie', model: 'group/role-fast' })
+  assert.deepEqual(er.parseRoute('magpie-responses/group/gpt-6-2-sol'), { provider: 'magpie-responses', model: 'group/gpt-6-2-sol' })
+  assert.throws(() => er.parseRoute('role-fast'), /路由格式/)
+  assert.throws(() => er.parseRoute('magpie/'), /路由格式/)
+})
+
+t('入口路由 overlay：只覆盖 B 的 agent-default-model，不写 profile', () => {
+  const yaml = er.routeOverlayYaml('magpie/group/role-fast')
+  assert.match(yaml, /^- id: agent-default-model$/m)
+  assert.match(yaml, /provider: magpie$/m)
+  assert.match(yaml, /model: group\/role-fast$/m)
+  assert.doesNotMatch(yaml, /group\/gpt-6-2-sol/, '不许落回用户手动线路')
+  const f = er.writeRouteOverlay(tmp, 'magpie/group/role-reason', 'route.yml')
+  assert.equal(fs.readFileSync(f, 'utf8'), yaml.replace('role-fast', 'role-reason'))
+})
+
+await ta('入口路由断言：读首个 request/header 的实际模型，不一致即不许过', async () => {
+  // 造一份最小会话日志（只含 request/header），不启动 dsh、不消耗模型调用
+  const { execFileSync } = await import('node:child_process')
+  const oldHome = process.env.HOME
+  try {
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'er-home-'))
+    process.env.HOME = fakeHome
+    const wsRoot = path.join(fakeHome, '.dsh', 'sessions', 'ws-x')
+    const sid = 'session-test'
+    const dir = path.join(wsRoot, sid)
+    fs.mkdirSync(dir, { recursive: true })
+    const line = JSON.stringify({ type: 'request/header', data: { header: { config: { provider: 'magpie', model: 'group/role-fast' } } } })
+    fs.writeFileSync(path.join(dir, 'session.v4.jsonl.zstd'), execFileSync('zstd', ['-q', '-c'], { input: line + '\n' }))
+    const got = await er.assertSessionRoute({ sessionId: sid, expect: 'magpie/group/role-fast', pollMs: 10, timeoutMs: 1000 })
+    assert.equal(got.ok, true)
+    const bad = await er.assertSessionRoute({ sessionId: sid, expect: 'magpie-responses/group/gpt-6-2-sol', pollMs: 10, timeoutMs: 1000 })
+    assert.equal(bad.ok, false, '落回用户手动线路必须拦住')
+    fs.rmSync(fakeHome, { recursive: true, force: true })
+  } finally { process.env.HOME = oldHome }
+})
+
+t('基线资格：eligible=false 的成品不入基线、入 rejects、直接删', () => {
+  const c = fs.mkdtempSync(path.join(os.tmpdir(), 'be-false-'))
+  const base = path.join(c, 'base')
+  fs.mkdirSync(path.join(c, '_source'))
+  fs.mkdirSync(path.join(c, '复习资料-20261217-0016'))
+  fs.writeFileSync(path.join(c, '复习资料-20261217-0016', '01.md'), 'x')
+  fs.mkdirSync(path.join(c, '_meta'))
+  fs.writeFileSync(path.join(c, '_meta', '基线资格.json'), JSON.stringify({ eligible: false, reason: 'stepfig-audit:1', source: 'driver' }))
+  const p = res.planClean(c, { baselineRoot: base })
+  assert.equal(p.moves.length, 0, '不合格成品不进 moves')
+  assert.equal(p.rejects.length, 1, '进 rejects')
+  assert.equal(p.rejects[0].reason, 'stepfig-audit:1')
+  assert.ok(p.deletes.includes(path.join(c, '复习资料-20261217-0016')), 'reject 成品要被删出课程目录')
+  const real = res.applyClean(c, p)
+  assert.equal(real.rejected.length, 1)
+  assert.equal(fs.existsSync(path.join(c, '复习资料-20261217-0016')), false, '拒绝成品已从磁盘删除')
+  fs.rmSync(c, { recursive: true, force: true })
+})
+
+t('基线资格：缺文件/坏文件默认合格；无成品时老槽一个不删', () => {
+  const c = fs.mkdtempSync(path.join(os.tmpdir(), 'be-default-'))
+  const base = path.join(c, 'base')
+  const slot = res.slotDirFor(c, base)
+  const old = path.join(slot, '_baseline-20261101-0900')
+  fs.mkdirSync(old, { recursive: true })
+  fs.writeFileSync(path.join(old, '.origin'), JSON.stringify({ courseDir: c }))
+  fs.mkdirSync(path.join(c, '_source'))
+  // 无资格文件 → 默认合格；无成品 → moves=0 → oldSlots 必须空
+  const p = res.planClean(c, { baselineRoot: base, since: '20261217-0000' })
+  assert.equal(res.readBaselineEligibility(c).eligible, true, '缺文件默认合格')
+  assert.equal(p.moves.length, 0)
+  assert.deepEqual(p.oldSlots, [], '无合格成品入槽时老基线全留')
+  assert.equal(fs.existsSync(old), true)
+  // 坏文件同样默认合格
+  fs.mkdirSync(path.join(c, '_meta'))
+  fs.writeFileSync(path.join(c, '_meta', '基线资格.json'), '{broken')
+  assert.equal(res.readBaselineEligibility(c).eligible, true, '坏文件默认合格')
+  fs.rmSync(c, { recursive: true, force: true })
+})
+
+t('基线资格：合格成品仍入槽，旧槽照单清理', () => {
+  const c = fs.mkdtempSync(path.join(os.tmpdir(), 'be-ok-'))
+  const base = path.join(c, 'base')
+  const slot = res.slotDirFor(c, base)
+  const old = path.join(slot, '_baseline-20261101-0900')
+  fs.mkdirSync(old, { recursive: true })
+  fs.writeFileSync(path.join(old, '.origin'), JSON.stringify({ courseDir: c }))
+  fs.mkdirSync(path.join(c, '_source'))
+  fs.mkdirSync(path.join(c, '复习资料-20261217-1000'))
+  fs.writeFileSync(path.join(c, '复习资料-20261217-1000', '01.md'), 'ok')
+  const p = res.planClean(c, { baselineRoot: base, since: '20261201-0000' })
+  assert.equal(p.moves.length, 1, '合格成品入槽')
+  assert.deepEqual(p.oldSlots.map((x) => path.basename(x)), ['_baseline-20261101-0900'], '有新槽时旧槽照删')
+  fs.rmSync(c, { recursive: true, force: true })
+})
+
+t('stepfig 摘要：红项取首条 MISSING，绿项取末行', () => {
+  const out = '卡里步骤图 25 张：OK 6 ／ 漏贴 9\n  MISSING p57 步骤2\n  MISSING p14 步骤1\n⚠ 声明无图但引了题面图卡 1 条'
+  assert.match(mod.stepfigVerdictDetail(out, 1), /^MISSING p57/)
+  assert.match(mod.stepfigVerdictDetail(out, 0), /声明无图/)
+  assert.equal(mod.stepfigVerdictDetail('', 1), '')
+})
+
+t('基线资格判定：无成品/机检红 → 不合格；全绿 → 合格', () => {
+  const noProduct = mod.baselineEligibility({ productDir: null, checks: [], failed: false })
+  assert.equal(noProduct.eligible, false)
+  assert.match(noProduct.reason, /未产出成品/)
+  const red = mod.baselineEligibility({ productDir: '/x', checks: [{ cmd: 'stepfig-audit', exit: 1 }], failed: true })
+  assert.equal(red.eligible, false)
+  assert.match(red.reason, /stepfig-audit:1/)
+  const green = mod.baselineEligibility({ productDir: '/x', checks: [{ cmd: 'lint', exit: 0 }], failed: false })
+  assert.equal(green.eligible, true)
+})
+
+// 假绿守卫：profile 的标准调用走 ${DSH_PROFILE_DIR}/node_modules/... 符号链接。
+// 旧 invokedDirectly 判定在链接下恒 false → 全部分发跳过、静默 exit 0。
+t('符号链接路径调用仍执行分发（静默假绿守卫）', () => {
+  const driver = fileURLToPath(new URL('./preset-driver.mjs', import.meta.url))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drv-link-'))
+  try {
+    const link = path.join(dir, 'preset-driver.mjs')
+    fs.symlinkSync(driver, link)
+    const r = spawnSync(process.execPath, [link, 'unknown-cmd'], { encoding: 'utf8' })
+    assert.equal(r.status, 2, 'usage 应 exit 2；静默 exit 0 = 分发被跳过')
+    assert.match(r.stderr, /用法:/)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 fs.rmSync(tmp, { recursive: true, force: true })

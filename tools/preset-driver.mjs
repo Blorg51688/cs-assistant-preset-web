@@ -12,11 +12,12 @@
  *   node tools/preset-driver.mjs freshness --preset cs-dev,cs-res-coord
  *   node tools/preset-driver.mjs freshness --url <带 token 的 dsh web URL>   # 附着已启动实例
  *   node tools/preset-driver.mjs boot [--keep]                 # 只启动并打印 PID/URL（调试用）
- *   node tools/preset-driver.mjs run --workspace <id|路径> --preset <id> --prompt <file|-> [--budget 15] [--no-audit] [--json]
- *   node tools/preset-driver.mjs hw-file [--workspace 自动作业] [--budget <分钟，默认不设>] [--json]
+ *   node tools/preset-driver.mjs run --workspace <id|路径> --preset <id> --prompt <file|-> [--route <provider/model>] [--budget 15] [--no-audit] [--json]
+ *   node tools/preset-driver.mjs hw-file [--workspace 自动作业] [--route <provider/model>] [--budget <分钟，默认不设>] [--json]
   node tools/preset-driver.mjs hw-verify --dir <运行目录> [--dir <...>] [--json]   # 只复检既有产物
   node tools/preset-driver.mjs res-verify --dir <课程目录> [--json]
-  node tools/preset-driver.mjs res-real --course <课程|路径> [--queue-id <id>] [--queue-item <n>] [--keep-parts] [--plan] [--budget <分钟，默认不设>] [--debug-dir <dir>] [--json]
+  node tools/preset-driver.mjs res-real --course <课程|路径> [--queue-id <id>] [--queue-item <n>] [--keep-parts] [--plan] [--route <provider/model>] [--budget <分钟，默认不设>] [--debug-dir <dir>] [--json]
+  node tools/preset-driver.mjs ob-real --course <科目> [--queue-id <id>] [--queue-item <n>] [--plan] [--route <provider/model>] [--budget <分钟，默认不设>] [--debug-dir <dir>] [--single-sheet] [--json]
  *
  * 选项：--patch-file <cordis.patch.yml>（默认本 bundle）· --dsh <bin> ·
  *       --json（机器可读 verdict）· --keep-host（freshness 收工后保留 B）· --timeout <ms>
@@ -51,6 +52,19 @@
  *   A4 收口＝会话树连续 2 轮 idle（每轮先 `session/wait` 再 `session/list` 看全树）；预算 90 分钟兜底。
  *   A5 机检 + 指标（collect-audit / receipt-crosscheck / product-lint / multitalk / wake-stall / 单图 read_image 次数）。
  *
+ * ob-real 判据（开卷线自驱动单轮，编号接续 A）：
+ *   O1 清场：每个成品目录 开卷手册-<戳>/ 先复制到 .baselines/开卷线/<科目>/_baseline-<戳>/ 并校验（文件数+字节），
+ *      全部成功后才删科目根成品目录、清过程产物（_meta/* 全删、其它 _ 前缀、根污染）；复制不完整即中止（不删任何东西）。
+ *      _source/、科目参数.md、已确认细目表.md 永不删；默认只留最近一槽，--queue-id 起点之后的槽全留。
+ *   O2 新鲜度前置（F1）。
+ *   O3 会话：cs-ob-coord + 显式 preset 断言；prompt 首行科目目录、第二行「开卷资料 <科目>，启用debug」；
+ *      不解析细目表确认（自驱动不等确认，按规格 7.1 记「细目表未经人确认」）。
+ *   O4 收口＝整棵会话树连续 2 轮 idle（复用 treeIdle / tickDecision）。
+ *   O5 收口机检：只调 node tools/ob-run.mjs audit --subject <科目根> [--single-sheet]；
+ *      audit exit 0 + JSON 才算过（清单完整、G0/G1/G2/G3、预期回执与 PDF 全过）。driver 不再猜最新、
+ *      不再重跑旧机检；非 idle（运行错误／输入未完成／预算到点）立即停机，不审计、不归档。
+ *   --debug-dir 只写维护日志；生产 debug 由入口「启用debug」触发（自驱动默认注入），与资料线同。
+ *
  * 边界（有意不覆盖）：
  *   - skills/ 与 docs/ 是**热加载**，不进预设 dump —— 本门禁只覆盖"预设声明"字节；
  *   - 附着模式要求 URL 带 token（launchToken 每进程随机，只经 stdout 打印一次）；
@@ -64,10 +78,19 @@ import {
   DEFAULT_COURSE_WS, BASELINE_ROOT, parseCourseQueue, resolveCourses,
   productDirs as resProductDirs, planClean, applyClean, keepPartsMarker,
 } from './lib/res-line.mjs'
+import {
+  DEFAULT_OB_WS, parseObTrigger, resolveSubjects, obProductDirs,
+  planObClean, applyObClean, slotDirForOb, obProductStamp, obTreeStats,
+  obSlotContentStats,
+} from './lib/ob-line.mjs'
 import { fileURLToPath } from 'node:url'
+import { isMain } from './lib/is-main.mjs'
 import {
   bootWeb, diskPresetDump, diskPresetIds, mintCookie, rpc, stopChild,
 } from './lib/remote-client.mjs'
+import {
+  DEFAULT_ENTRY_ROUTE, parseRoute, writeRouteOverlay, assertSessionRoute,
+} from './lib/entry-route.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const DEFAULT_BUNDLE = path.resolve(here, '..')
@@ -77,12 +100,31 @@ function usage(msg) {
   console.error(`用法:
   node tools/preset-driver.mjs freshness [--preset <id[,id]>] [--url <带 token 的 URL>] [--wait <秒>] [--json]
   node tools/preset-driver.mjs run --workspace <id|路径> --preset <id> --prompt <file|-> [--budget 15] [--no-audit] [--json]
-  node tools/preset-driver.mjs hw-file [--workspace 自动作业] [--budget <分钟，默认不设>] [--json]
+  node tools/preset-driver.mjs hw-file [--workspace 自动作业] [--route <provider/model>] [--budget <分钟，默认不设>] [--json]
   node tools/preset-driver.mjs hw-verify --dir <运行目录> [--dir <...>] [--json]   # 只复检既有产物
   node tools/preset-driver.mjs res-verify --dir <课程目录> [--json]
-  node tools/preset-driver.mjs res-real --course <课程|路径> [--queue-id <id>] [--queue-item <n>] [--keep-parts] [--plan] [--budget <分钟，默认不设>] [--debug-dir <dir>] [--json]
+  node tools/preset-driver.mjs res-real --course <课程|路径> [--queue-id <id>] [--queue-item <n>] [--keep-parts] [--plan] [--route <provider/model>] [--budget <分钟，默认不设>] [--debug-dir <dir>] [--json]
+  node tools/preset-driver.mjs ob-real --course <科目> [--queue-id <id>] [--queue-item <n>] [--plan] [--route <provider/model>] [--budget <分钟，默认不设>] [--debug-dir <dir>] [--single-sheet] [--json]
   node tools/preset-driver.mjs boot [--keep] [--keep-host] [--json]`)
   process.exit(2)
+}
+
+/** 入口路由：给这个 B 挂一份 patch overlay（默认 role-fast），不写 profile、不影响 A。 */
+function entryRouteFor(opts) {
+  const route = opts.route ?? DEFAULT_ENTRY_ROUTE
+  const dir = opts.debugDir ?? fs.mkdtempSync(path.join(process.env.TMPDIR ?? process.env.TEMP ?? '/tmp', 'drv-route-'))
+  const patch = writeRouteOverlay(dir, route)
+  return { route, patch }
+}
+
+/** 建会话后断言实际路由（读首个 request/header），零模型调用；不符即抛，省下一次 10 分钟空转。 */
+async function assertEntryRoute(opts, sessionId, route, checks, code) {
+  const got = await assertSessionRoute({ sessionId, expect: route })
+  if (opts.debugDir) dlog(opts.debugDir, 'route.assert', { expect: route, actual: got.actual, ok: got.ok })
+  const shown = got.actual ? `${got.actual.provider}/${got.actual.model}` : '未取到 request/header'
+  checks.push({ cmd: 'entry-route', target: sessionId, exit: got.ok ? 0 : 1, detail: `${shown} (期望 ${route})` })
+  if (!got.ok) throw new Error(`${code} 失败：入口路由不符，期望 ${route}，实际 ${shown}（默认值可能又落回不可用线路）`)
+  return got
 }
 
 function parseArgs(argv) {
@@ -110,6 +152,8 @@ function parseArgs(argv) {
     else if (a === '--keep-parts') opts.keepParts = true
     else if (a === '--plan') opts.plan = true
     else if (a === '--debug-dir') opts.debugDir = argv[++i]
+    else if (a === '--single-sheet') opts.singleSheet = true
+    else if (a === '--route') opts.route = argv[++i]
     else if (a === '-h' || a === '--help') usage()
     else usage(`未知参数 ${a}`)
   }
@@ -175,6 +219,8 @@ async function freshness(opts) {
   let url = opts.url
   let bootMs = null
   let failed = false
+  // 失败原因随结论回显：旧版只打 stderr，结论行照写 PASS（2026-12-13「0/18 · PASS」假绿）。
+  let failReason = null
   const waitSec = opts.waitSec ?? 10
   const results = []
 
@@ -197,7 +243,8 @@ async function freshness(opts) {
     results.push(...rs)
     failed = pending.length > 0
   } catch (err) {
-    console.error(`preset-driver: freshness 失败 — ${err?.message ?? err}`)
+    failReason = String(err?.message ?? err)
+    console.error(`preset-driver: freshness 失败 — ${failReason}`)
     failed = true
   } finally {
     if (child) {
@@ -207,6 +254,10 @@ async function freshness(opts) {
     }
   }
 
+  // 假绿守卫（2026-12-13 实测）：附着模式下曾出现「0 个预设 · PASS」——一个也没比就判过。
+  // 比较结果数必须等于应比数，否则 drift，并把「只比了 N/M」写进结论行。
+  const shortfall = results.length !== want.length
+  if (shortfall) failed = true
   const drift = results.filter((r) => !r.equal)
   const verdict = {
     at: new Date().toISOString(),
@@ -217,11 +268,14 @@ async function freshness(opts) {
     bootMs,
     presets: results,
     verdict: failed ? 'drift' : 'pass',
+    shortfall,
+    failReason,
   }
   if (opts.json) {
     console.log(JSON.stringify(verdict, null, 2))
   } else {
-    console.log(`freshness: ${results.length} 个预设 · 磁盘 ${path.basename(patchFile)}（mtime ${verdict.patchFileMtime}）`)
+    console.log(`freshness: ${results.length}/${want.length} 个预设 · 磁盘 ${path.basename(patchFile)}（mtime ${verdict.patchFileMtime}）`)
+    if (shortfall) console.error(`preset-driver: 只比了 ${results.length}/${want.length} 个预设——进程未返回其余预设的声明，按 drift 计（不比 = 不算通过）`)
     for (const r of results) {
       const hint = r.direction === 'ghost' ? '  ← ghost：进程持有磁盘已删除的字节，只有重启能清'
         : r.direction === 'stale' ? '  ← stale：磁盘有而进程没有（热重载未生效/已超窗口），重启' : ''
@@ -229,8 +283,11 @@ async function freshness(opts) {
     }
     if (attached) console.log('  （附着模式：未启动新实例）')
     else console.log(`  （B 启动 ${bootMs}ms，收工 SIGTERM）`)
-    console.log(drift.length
-      ? `freshness: DRIFT — ${drift.map((r) => `${r.id}(${r.direction ?? '?'})`).join(', ')}（进程与磁盘不一致；等满 ${waitSec}s 仍不齐 → 重启该进程）`
+    console.log(drift.length || shortfall
+      ? `freshness: DRIFT — ${drift.length ? drift.map((r) => `${r.id}(${r.direction ?? '?'})`).join(', ') : ''}` +
+        `${shortfall ? `${drift.length ? '；' : ''}只比了 ${results.length}/${want.length} 个预设` : ''}` +
+        `${failReason ? `；原因：${failReason}` : ''}` +
+        `（不比或比不齐都不算通过；等满 ${waitSec}s 仍不齐 → 重启该进程）`
       : `freshness: PASS — 进程内声明与磁盘逐字节一致（等待窗口 ${waitSec}s 内收敛）`)
   }
   return failed ? 1 : 0
@@ -301,7 +358,8 @@ async function runCmd(opts) {
   let reason = null, elapsedMs = 0, reply = ''
 
   try {
-    const b = await bootWeb({ dsh: opts.dsh, cwd: DEFAULT_BUNDLE, timeoutMs: opts.timeoutMs })
+    const er = entryRouteFor(opts)
+    const b = await bootWeb({ dsh: opts.dsh, cwd: DEFAULT_BUNDLE, timeoutMs: opts.timeoutMs, patch: er.patch })
     child = b.child
     const url = b.url
     const cookie = await mintCookie(url)
@@ -318,6 +376,7 @@ async function runCmd(opts) {
       request: { requestId: `drv-${randomUUID()}`, sessionId, mode: 'queue', content: [{ type: 'text', text: prompt }], clientTimeZone: 'Asia/Shanghai' },
     }, { cookie })
     checks.push({ cmd: 'session/prompt', exit: 0, detail: `${prompt.length}B` })
+    await assertEntryRoute(opts, sessionId, er.route, checks, 'R1')
 
     const { last, elapsedMs: e } = await driveSession(url, cookie, { sessionId, budgetMs })
     reason = last.reason
@@ -452,7 +511,7 @@ function runSim(tool, wsPath, { lectures } = {}) {
 }
 
 async function hwFileCmd(opts) {
-  const wsPath = (opts.workspace === '自动作业' || !opts.workspace) ? path.join(process.env.HOME ?? '', 'dsh-workspaces/自动作业') : path.resolve(opts.workspace)
+  const wsPath = (opts.workspace === '自动作业' || !opts.workspace) ? '/home/blorg/dsh-workspaces/自动作业' : path.resolve(opts.workspace)
   // 墙钟预算不是收工判据：树 idle 连中两轮就已经判定「跑完或卡住」，机检负责分开；
   // 硬砍一刀只会把「本来能暴露问题」的一次实测变成废品（2026-11-26 实测：预算到点截断，5 块只收 2 块）。
   // --budget 仍可显式传，传了才当上限（调试用），默认 = null 表示等到树 idle 为止。
@@ -470,7 +529,8 @@ async function hwFileCmd(opts) {
     if (!trigger) throw new Error('sim-hw 输出解析失败')
     const mats = { attach: [path.join(driverDir, '附件/X.md'), path.join(driverDir, '附件/Y.txt')], trigger }
 
-    const b = await bootWeb({ dsh: opts.dsh, cwd: DEFAULT_BUNDLE, timeoutMs: opts.timeoutMs })
+    const er = entryRouteFor(opts)
+    const b = await bootWeb({ dsh: opts.dsh, cwd: DEFAULT_BUNDLE, timeoutMs: opts.timeoutMs, patch: er.patch })
     child = b.child
     dlog(opts.debugDir, 'boot.ready', { port: b.port, ms: b.ms })
     const url = b.url
@@ -487,6 +547,7 @@ async function hwFileCmd(opts) {
     const prompt = [...mats.attach, mats.trigger].join('\n')
     await rpc(url, 'session/prompt', { request: { requestId: `hw-${randomUUID()}`, sessionId, mode: 'queue', content: [{ type: 'text', text: prompt }], clientTimeZone: 'Asia/Shanghai' } }, { cookie })
     checks.push({ cmd: 'session/prompt', target: sessionId, exit: 0, detail: `${prompt.length}B` })
+    await assertEntryRoute(opts, sessionId, er.route, checks, 'H2')
 
     // H2 收工：盘上证据为准；idle 后退避再等（子代理结算会唤醒根）
     const base = runBaseOf(wsPath)
@@ -719,7 +780,8 @@ function collectMetrics(courseDir, workspace, sinceMs) {
           const key = sc.preset ? `${sc.preset}|${name}` : name
           fig.set(key, (fig.get(key) ?? 0) + n)
         }
-        const hot = sc.cropsByImage.find(([, n]) => n > 2)
+        // 2026-12-08：统合不再裁图（图归采集），出现 -crop 即违例（阈值 0）；图归采集已写进 cs-lessons L206
+        const hot = sc.cropsByImage.find(([, n]) => n > 0)
         if ((sc.preset === 'cs-res-synth' || sc.preset === 'cs-res-coord') && sc.maxGapMin > 15) {
           metrics.middleSilence = metrics.middleSilence || []
           metrics.middleSilence.push({ session: dir, preset: sc.preset, gapMin: Math.round(sc.maxGapMin) })
@@ -764,12 +826,28 @@ export function scanSessionMetrics(txt, courseDir = '') {
       } catch { /* 非事件行 */ }
     }
     if (!ln.includes('"type":"tool/call"')) continue
-    if (isSynth && ln.includes('magick')) {
-      const n = (ln.match(/magick[^"]*?-crop/g) || []).length
-      crops += n
-      // 同图反复试修才是违规；多张图各裁一次属正常（persona 允许 ≤2 张/块自渲染）
-      const t = ln.match(/([A-Za-z0-9_.-]+\.(?:png|jpe?g))/)
-      if (n && t) cropsByImage.set(path.basename(t[1]), (cropsByImage.get(path.basename(t[1])) ?? 0) + n)
+    // 只数 **bash 命令本身**的 -crop：write/edit 行里引述的命令文本（溯源记录里抄一遍重建命令是合法内容）
+    // 不是影像操作——按整行 JSON 计数会把文档文案数成调用（2026-12-08 实测 5 记 2，同 L200「判据读错对象」型）。
+    // tool/call 行的 arguments 是 JSON 字符串，先取 `"name":"bash"` 那层的 command 字段再在**解码后的命令**上匹配。
+    if (isSynth && ln.includes('"name":"bash"')) {
+      // arguments 兼容两种形状：真实日志是 JSON 包裹的 {command:"..."}；单测/旧数据是裸命令字符串
+      let cmd = ''
+      try {
+        const a = JSON.parse(ln).data?.arguments
+        if (typeof a === 'string') { try { const o = JSON.parse(a); cmd = typeof o === 'string' ? o : String(o.command ?? '') } catch { cmd = a } }
+        else if (a && typeof a === 'object') cmd = String(a.command ?? '')
+      } catch { /* 非 JSON 行 */ }
+      // 只数**影像命令段**里的 -crop：统合合法地会用 bash 做 grep / printf 调试日志 / 复述重建命令，
+      // 那些行里的「-crop」字样不是影像操作（2026-12-09 审计 P2）。按 `;`/`&&`/`||` 切段，只看
+      // 以 magick/convert 起头的段。
+      const segs = cmd.split(/;|&&|\|\|/).map((x) => x.trim()).filter(Boolean)
+      const n = segs.filter((seg) => /^(?:magick|convert)\b/.test(seg)).reduce((acc, seg) => acc + (seg.match(/-crop\b/g) || []).length, 0)
+      if (n) {
+        crops += n
+        // 统合无裁图职责：任何 -crop 都是越界（2026-12-08 责任划分）
+        const t = cmd.match(/(?:magick\s+\S+\s+-crop\s+|\b)([A-Za-z0-9_.-]+\.(?:png|jpe?g))/)
+        if (t) cropsByImage.set(path.basename(t[1]), (cropsByImage.get(path.basename(t[1])) ?? 0) + n)
+      }
     }
     if (!ln.includes('"name":"read_image"')) continue
     for (const g of ln.matchAll(/([A-Za-z0-9_.-]+\.(?:png|jpe?g))/g)) {
@@ -807,6 +885,38 @@ function dlog(dir, event, fields = {}) {
  * 且把 `peak` 变成**显式入参**：块内变量（原本 const 在 try 里）一旦被收尾引用就是 ReferenceError，
  * 而那行的异常会把整份 verdict 吃掉（2026-11-26 实测：跑完 68 分钟、check 全算完，崩在记录行）。
  */
+/**
+ * stepfig-audit 的 verdict 摘要取法（纯函数）：红项取首条 MISSING（真红因，2026-12-16 实测
+ * 「漏贴 9 张」被末行 WARN 盖住），绿项取末行（统计行）。detail 字段只影响人读的摘要，不改 exit 码。
+ */
+/**
+ * 算基线资格（纯函数）：没有成品 / 任何机检红项 → 不合格；否则合格。
+ * reason 列出失败项，写进 <课程>/_meta/基线资格.json，下一轮清场据此拒绝残缺成品入基线。
+ */
+export function baselineEligibility({ productDir, checks, failed }) {
+  const bad = (checks ?? []).filter((c) => c.exit !== 0).map((c) => `${c.cmd}:${c.exit}`)
+  if (!productDir) return { eligible: false, reason: '未产出成品', source: 'driver', checks: bad }
+  if (failed || bad.length) return { eligible: false, reason: bad.join('、') || '机检失败', source: 'driver', checks: bad }
+  return { eligible: true, reason: '', source: 'driver', checks: [] }
+}
+
+/** 写基线资格文件（旁路，失败只返回错误、不阻断 verdict）。 */
+function writeBaselineEligibility(courseDir, result) {
+  try {
+    const p = path.join(courseDir, '_meta', '基线资格.json')
+    fs.mkdirSync(path.dirname(p), { recursive: true })
+    fs.writeFileSync(p, JSON.stringify({ ...result, at: new Date().toISOString() }, null, 1) + '\n')
+    return null
+  } catch (e) { return e?.message ?? String(e) }
+}
+
+export function stepfigVerdictDetail(out, exitCode) {
+  const lines = String(out ?? '').split('\n').map((l) => l.trim()).filter(Boolean)
+  if (!lines.length) return ''
+  if (exitCode !== 0) return lines.find((l) => /^MISSING\b|^✗/.test(l)) ?? lines[0]
+  return lines[lines.length - 1]
+}
+
 export function courseRecord({ n, course, checks, reason, elapsedS, peak }) {
   return {
     n: n ?? null, course, checks: checks.map((c) => `${c.cmd}:${c.exit}`), reason,
@@ -855,7 +965,8 @@ async function resRealCmd(opts) {
     if (opts.keepParts && !kpm.wrote) checks.push({ cmd: 'keep-parts', target: courseDir, exit: kpm.cards ? 0 : 1, detail: `skip(${kpm.reason ?? 'unknown'})` })
     else checks.push({ cmd: 'keep-parts', target: courseDir, exit: 0, detail: kpm.wrote ? `marked(cards=${kpm.cards})` : 'not-requested' })
 
-    const b = await bootWeb({ dsh: opts.dsh, cwd: DEFAULT_BUNDLE, timeoutMs: opts.timeoutMs })
+    const er = entryRouteFor(opts)
+    const b = await bootWeb({ dsh: opts.dsh, cwd: DEFAULT_BUNDLE, timeoutMs: opts.timeoutMs, patch: er.patch })
     child = b.child
     dlog(opts.debugDir, 'boot.ready', { port: b.port, ms: b.ms })
     const url = b.url
@@ -877,6 +988,7 @@ async function resRealCmd(opts) {
     // 只记「派了什么形状的单」：首行是不是课程目录 + 字节数。全文属任务内容，留给资料线开发自己的会话
     dlog(opts.debugDir, 'prompt', { bytes: prompt.length, hasCourseDir: /^\/.+/.test(prompt.split('\n')[0] ?? '') })
     checks.push({ cmd: 'session/prompt', target: sessionId, exit: 0, detail: `${prompt.length}B` })
+    await assertEntryRoute(opts, sessionId, er.route, checks, 'A3')
 
     // A4 收口：整棵会话树连续 2 轮 idle（见下方 treeIdle 的由来）
     // 收口判据＝**整棵会话树都不在运行，连续 2 轮**（根 + 全部子孙）。
@@ -938,15 +1050,20 @@ async function resRealCmd(opts) {
     checks.push({ cmd: 'receipt-crosscheck', target: courseDir, exit: rc.exit, detail: rc.detail.split('\n').filter(Boolean).slice(-1)[0] ?? '' })
     const pl = execCheck('node', [path.join(DEFAULT_BUNDLE, 'tools/product-lint.mjs'), productDir])
     checks.push({ cmd: 'product-lint', target: productDir, exit: pl.exit, detail: pl.detail.split('\n').filter(Boolean).slice(-1)[0] ?? '' })
+    // 阶段图落地对账（2026-12-15）：此前只在 verify persona 里跑、不进机检——人工智能导论Ⅰ 实测
+    // 9 张步骤图未贴也无规范拒收，三道机检全绿（verify 放行了自由措辞的理由）。判据唯一真相在
+    // stepfig-audit 头注释（三类合法拒收），这里只采 exit 码。
+    const sf = execCheck('node', [path.join(DEFAULT_BUNDLE, 'tools/stepfig-audit.mjs'), productDir, path.join(courseDir, '_parts'), '--meta', path.join(courseDir, '_meta')])
+    checks.push({ cmd: 'stepfig-audit', target: productDir, exit: sf.exit, detail: stepfigVerdictDetail(sf.detail, sf.exit) })
     metrics = collectMetrics(courseDir, workspace, T0)
     // 只留协议健康度（多嘴/空转/图上反复试修）；读图次数本身是内容层指标，不属流程正确性
     dlog(opts.debugDir, 'metrics', { multitalk: metrics.multitalk?.exit, wakeStall: metrics.wakeStall?.exit })
     // 「图上反复试修」从提示词纪律升为机检项（审计 P1）：统合侧同会话 magick -crop >2 次即 fail，
     // 修图应一次到位；真要微调也该回源重渲（那走 pdf-figure，不带 -crop 试修）。
     if (metrics.synthCropAbuse?.length) {
-      checks.push({ cmd: 'magick-abuse', target: courseDir, exit: 1, detail: `统合会话 ${metrics.synthCropAbuse.length} 个超阈（最多 crops=${Math.max(...metrics.synthCropAbuse.map((x) => x.crops))}）` })
+      checks.push({ cmd: 'magick-abuse', target: courseDir, exit: 1, detail: `统合会话 ${metrics.synthCropAbuse.length} 个出现 -crop（统合无裁图职责）` })
       dlog(opts.debugDir, 'synth.crop-abuse', { sessions: metrics.synthCropAbuse })
-    } else checks.push({ cmd: 'magick-abuse', target: courseDir, exit: 0, detail: 'synth -crop ≤2/会话' })
+    } else checks.push({ cmd: 'magick-abuse', target: courseDir, exit: 0, detail: 'synth 零 -crop（图归采集）' })
     // 中间层空转：wake-stall 只在**中间层**判红（叶子等派单属正常），exit 1＝下级结算投不到（2026-11-27
     // 计算机系统结构Ⅱ 实测统合 B1 空转 116min，跑完却判不出——它只写进 metrics，没人看）。
     if (metrics.wakeStall) checks.push({ cmd: 'wake-stall', target: courseDir, exit: metrics.wakeStall.exit, detail: metrics.wakeStall.tail.join(' / ').slice(0, 160) })
@@ -962,6 +1079,11 @@ async function resRealCmd(opts) {
     if (child) { const clean = await stopChild(child); if (!clean) console.error('preset-driver: B SIGKILL 兜底') }
   }
   if (checks.some((c) => c.exit !== 0)) failed = true
+  // 基线资格（2026-12-17）：残缺/空实测不得在下轮清场时顶替老基线。写盘是旁路，失败只提示、不吞 verdict。
+  const elig = baselineEligibility({ productDir, checks, failed })
+  const eligErr = writeBaselineEligibility(courseDir, elig)
+  if (eligErr) console.error(`preset-driver: 基线资格写入失败（不阻断判据）— ${eligErr}`)
+  dlog(opts.debugDir, 'baseline.eligibility', { eligible: elig.eligible, reason: elig.reason })
   // elapsedS 必留：耗时是协议的一等指标（试点 1 门课 3 轮 15/27/72 分钟，事后只能靠墙钟反推）
   // 记录是旁路、verdict 才是收工依据：写记录这行无论因何抛异常，都不许吃掉判据（2026-11-26 实测代价：整轮 verdict 丢失）。
   try {
@@ -986,6 +1108,265 @@ async function resRealCmd(opts) {
   }
   return failed ? 1 : 0
 }
+
+// ── 开卷线自驱动单轮：ob-real ─────────────────────────────
+
+/** O5 审计命令唯一真相：ob-run.mjs audit；--single-sheet 原样透传。 */
+export function obAuditArgs(subjectDir, { singleSheet = false } = {}) {
+  const args = ['audit', '--subject', subjectDir]
+  if (singleSheet) args.push('--single-sheet')
+  return args
+}
+
+/**
+ * 读 ob-run audit 的 JSON。exit 非 0、显式 verdict=FAIL / ok=false、或缺 JSON 都判失败；
+ * JSON 里的 checks 只用于展示，不在这里重跑任何旧机检。
+ */
+export function obAuditVerdict(exit, text) {
+  let json = null
+  try { json = JSON.parse(text) } catch { /* 非 JSON 按失败处理 */ }
+  const rows = Array.isArray(json?.checks) ? json.checks : []
+  const checks = rows.map((c, i) => {
+    const name = c?.cmd ?? c?.name ?? c?.gate ?? c?.id ?? `check-${i + 1}`
+    const hasExit = typeof c?.exit === 'number' && Number.isFinite(c.exit)
+    const passed = c?.ok === true || c?.pass === true || String(c?.status).toLowerCase() === 'pass'
+    return {
+      cmd: String(name),
+      exit: hasExit ? c.exit : (passed ? 0 : 1),
+      detail: String(c?.detail ?? c?.message ?? c?.reason ?? ''),
+    }
+  })
+  const explicitFail = !json || typeof json !== 'object' || json.ok === false ||
+    json.verdict === 'fail' || json.verdict === 'FAIL'
+  const ok = exit === 0 && !explicitFail
+  const bits = []
+  if (!json) bits.push('audit JSON 缺失')
+  if (json?.verdict) bits.push('verdict=' + json.verdict)
+  if (json?.summary) bits.push(String(json.summary))
+  if (checks.length) {
+    const bad = checks.filter((c) => c.exit !== 0)
+    bits.push(bad.length
+      ? `${bad.length}/${checks.length} 子检失败：${bad.slice(0, 3).map((c) => c.cmd).join(',')}`
+      : `${checks.length} 子检通过`)
+  }
+  return { exit, ok, json, checks, detail: bits.join('；') || (exit === 0 ? 'audit exit 0' : 'audit exit ' + exit) }
+}
+
+/** 收口三分：idle 才审计+归档；incomplete / error 立即停机，不审计、不归档。 */
+export function obStopDecision({ waitReason = null, idle = false, idleStreak = 0, budgetExhausted = false, error = null } = {}) {
+  if (error) return { status: 'error', okToAudit: false, reason: String(error) }
+  if (waitReason === 'input-required') return { status: 'incomplete', okToAudit: false, reason: 'input-required' }
+  if (budgetExhausted) return { status: 'incomplete', okToAudit: false, reason: 'budget-exhausted' }
+  if (waitReason === 'idle' && idle && idleStreak >= 2) return { status: 'idle', okToAudit: true, reason: 'idle' }
+  return { status: 'incomplete', okToAudit: false, reason: waitReason ? 'stopped:' + waitReason : 'stopped' }
+}
+
+/** 与资料线同口径：入口默认含「启用debug」；--debug-dir 只写维护日志，不进 prompt。 */
+export function obPrompt({ subjectDir, subjectName }) {
+  return subjectDir + '\n开卷资料 ' + subjectName + '，启用debug' +
+    '\n本轮模式：自驱动（ob-real）。不等细目表确认，按规格 7.1 直接续行；没有已确认细目表时，在结论里标「细目表未经人确认」。'
+}
+
+/** 归档目标必须有且只有一个成品目录：清场后本轮只该产一份，不猜最新。 */
+export function obArchiveTarget(subjectDir) {
+  const dirs = obProductDirs(subjectDir)
+  if (dirs.length !== 1) return { ok: false, dirs, reason: '成品目录数=' + dirs.length + '（不猜最新，要求唯一）' }
+  return { ok: true, dir: dirs[0], dirs }
+}
+
+// 收工归档：把本轮新产出的成品目录复制进唯一基线根（槽名＝成品戳）。
+// 清场只搬「清场时已存在」的成品；本轮跑出来的成品没人搬——下一轮清场会直接删掉它。
+// 只复制不删源（区别于清场搬运），文件数+字节校验后才落 .origin，失败留诊断不伪称成功。
+export function archiveObProduct(subjectDir, productDir, { baselineRoot = null, queueId = null, since = null } = {}) {
+  if (!productDir || !fs.existsSync(productDir)) return { ok: false, reason: '无成品目录' }
+  const slotDir = baselineRoot ? slotDirForOb(subjectDir, baselineRoot) : slotDirForOb(subjectDir)
+  const stamp = obProductStamp(productDir)
+  const to = path.join(slotDir, '_baseline-' + stamp)
+  const srcStats = obTreeStats(productDir)
+  if (!srcStats.files) return { ok: false, reason: '成品目录为空' }
+  // queueId 是不透明标签；since 只为兼容旧调用方保留，绝不拿它和戳比大小。
+  const qid = queueId ?? since ?? null
+  try {
+    if (fs.existsSync(to)) {
+      // .origin 是归档元数据，不算成品内容；同槽内容一致就复用，不一致一律不覆盖。
+      const got = obSlotContentStats(to)
+      if (got.files === srcStats.files && got.bytes === srcStats.bytes) return { ok: true, slot: to, reused: true }
+      return { ok: false, reason: '同名槽已存在且内容不一致，不覆盖：' + to }
+    }
+    fs.mkdirSync(to, { recursive: true })
+    const copy = (from, dst) => {
+      fs.mkdirSync(dst, { recursive: true })
+      let files = 0, bytes = 0
+      for (const e of fs.readdirSync(from, { withFileTypes: true })) {
+        const a = path.join(from, e.name), b = path.join(dst, e.name)
+        if (e.isDirectory()) { const s = copy(a, b); files += s.files; bytes += s.bytes }
+        else { fs.copyFileSync(a, b); files++; bytes += fs.statSync(a).size }
+      }
+      return { files, bytes }
+    }
+    const got = copy(productDir, to)
+    if (got.files !== srcStats.files || got.bytes !== srcStats.bytes) throw new Error(`复制不完整 ${got.files}/${srcStats.files} 文件 ${got.bytes}/${srcStats.bytes} 字节`)
+    fs.writeFileSync(path.join(to, '.origin'), JSON.stringify({ subjectDir: path.resolve(subjectDir), queueId: qid, at: new Date().toISOString() }, null, 1) + '\n')
+    return { ok: true, slot: to }
+  } catch (e) {
+    return { ok: false, reason: String(e?.message ?? e), slot: to }
+  }
+}
+
+async function obRealCmd(opts) {
+  if (!opts.course) usage('ob-real 需要 --course <科目|路径>')
+  const resolved = resolveSubjects(parseObTrigger(opts.course).subjects, DEFAULT_OB_WS)[0]
+  if (!resolved?.ok) usage('科目不可用：' + opts.course + '（' + (resolved?.reason ?? '解析失败') + '）')
+  const subjectDir = resolved.dir
+  const patchFile = path.join(DEFAULT_BUNDLE, 'cordis.patch.yml')
+  const ids = diskPresetIds(patchFile)
+  const budgetMs = opts.budgetMin == null ? null : opts.budgetMin * 60000
+  const checks = []
+  let child = null, sessionId = null, pendingInput = null
+  let stop = obStopDecision({ reason: 'not-started' }), cleanLog = null, audit = null, archived = null
+  let productDirs = [], archiveTarget = null
+  const peak = { sessions: 0, running: 0 }
+  const T0 = Date.now()
+  const hasConfirmed = fs.existsSync(path.join(subjectDir, '已确认细目表.md'))
+  const blueprintNote = hasConfirmed ? '已确认细目表存在（只读对照，不等确认）' : '细目表未经人确认'
+
+  // queueId 是不透明标签，绝不塞进 since 当时间戳比大小（会误删同队列槽）。
+  const plan = planObClean(subjectDir, { queueId: opts.queueId ?? null })
+  dlog(opts.debugDir, 'clean.plan', { subject: resolved.name, copies: plan.copies.length, deletes: plan.deletes.length, queueId: opts.queueId ?? null, blueprintNote })
+  if (opts.plan) {
+    const out = { stage: 'ob-real-plan', n: opts.queueItem ?? null, queueId: opts.queueId ?? null, subject: resolved.name, subjectDir, ...plan, blueprintNote }
+    console.log(JSON.stringify(out, null, 2))
+    return plan.conflicts?.length ? 1 : 0
+  }
+
+  try {
+    cleanLog = applyObClean(subjectDir, plan)
+    dlog(opts.debugDir, 'clean.applied', { before: cleanLog.before, after: cleanLog.after, slot: cleanLog.baselineSlot })
+    checks.push({ cmd: 'clean', target: subjectDir, exit: 0, detail: 'before=' + cleanLog.before + ' after=' + cleanLog.after + ' 复制=' + cleanLog.copied.length + ' 删=' + cleanLog.deleted.length })
+
+    const er = entryRouteFor(opts)
+    const b = await bootWeb({ dsh: opts.dsh, cwd: DEFAULT_BUNDLE, timeoutMs: opts.timeoutMs, patch: er.patch })
+    child = b.child
+    dlog(opts.debugDir, 'boot.ready', { port: b.port, ms: b.ms })
+    const url = b.url
+    const cookie = await mintCookie(url)
+    const fresh = await comparePresets(url, cookie, patchFile, ids, opts.waitSec ?? 10)
+    dlog(opts.debugDir, 'freshness', { presets: ids.length, pending: fresh.pending })
+    checks.push({ cmd: 'freshness', target: 'cs-*', exit: fresh.pending.length ? 1 : 0, detail: fresh.pending.length ? 'drift: ' + fresh.pending.join(',') : ids.length + ' presets equal' })
+    if (fresh.pending.length) throw new Error('O2 失败：B 预设与磁盘不一致')
+
+    const created = await rpc(url, 'session/create', { request: { workspaceId: resolveWorkspace('开卷资料').workspaceId, agentPreset: 'cs-ob-coord' } }, { cookie })
+    sessionId = created.sessionId
+    dlog(opts.debugDir, 'session.create', { sessionId, preset: created.agentPreset })
+    checks.push({ cmd: 'session/create', target: sessionId, exit: created.agentPreset === 'cs-ob-coord' ? 0 : 1, detail: 'agentPreset=' + created.agentPreset })
+    if (created.agentPreset !== 'cs-ob-coord') throw new Error('O3 失败：create 返回 preset 不符')
+
+    // O3 prompt：首行科目目录、次行触发语（含「启用debug」，与资料线同）、第三行显式模式。
+    const prompt = obPrompt({ subjectDir, subjectName: resolved.name })
+    await rpc(url, 'session/prompt', { request: { requestId: 'or-' + randomUUID(), sessionId, mode: 'queue', content: [{ type: 'text', text: prompt }], clientTimeZone: 'Asia/Shanghai' } }, { cookie })
+    dlog(opts.debugDir, 'prompt', { bytes: prompt.length, hasSubjectDir: /^\/.+/.test(prompt.split('\n')[0] ?? ''), secondLine: prompt.split('\n')[1] ?? '', modeLine: prompt.split('\n')[2] ?? '', blueprintNote })
+    checks.push({ cmd: 'session/prompt', target: sessionId, exit: 0, detail: prompt.length + 'B' })
+    await assertEntryRoute(opts, sessionId, er.route, checks, 'O3')
+
+    // O4：整棵会话树连续 2 轮 idle。waitReason / idle / idleStreak 三件事分开留，
+    // 供 obStopDecision 区分 idle（可审计）与 incomplete（输入未完成/预算到点，立即停机）。
+    let idleStreak = 0
+    let lastTick = null
+    let waitReason = null
+    let finalTree = { idle: false, rows: [] }
+    while (budgetMs == null || Date.now() - T0 < budgetMs) {
+      const last = await rpc(url, 'session/wait', { request: { sessionId, timeoutMs: 30000 } }, { cookie })
+      waitReason = last.reason ?? null
+      if (waitReason === 'input-required') {
+        try { pendingInput = (await rpc(url, 'session/state', { request: { sessionId } }, { cookie })).pendingInput ?? null } catch {}
+        break
+      }
+      const t = await treeIdle(url, cookie, sessionId)
+      finalTree = t
+      idleStreak = t.idle ? idleStreak + 1 : 0
+      const tick = {
+        elapsedS: Math.round((Date.now() - T0) / 1000),
+        running: t.rows.filter((r) => r.running).length,
+        sessions: t.rows.length,
+        products: obProductDirs(subjectDir).length,
+        idleStreak,
+      }
+      peak.sessions = Math.max(peak.sessions, tick.sessions)
+      peak.running = Math.max(peak.running, tick.running)
+      if (tickDecision(lastTick, tick)) {
+        dlog(opts.debugDir, 'wait.tick', { ...tick, idle: t.idle, waitReason, stop: stop.status })
+        lastTick = tick
+      }
+      if (waitReason === 'idle') {
+        if (t.idle && idleStreak >= 2) break
+        await new Promise((r) => setTimeout(r, 30000))
+      }
+    }
+    const budgetExhausted = budgetMs != null && Date.now() - T0 >= budgetMs && stop.status !== 'idle'
+    stop = obStopDecision({ waitReason, idle: finalTree.idle, idleStreak, budgetExhausted })
+    checks.push({ cmd: '收口', target: sessionId, exit: stop.status === 'idle' ? 0 : 1, detail: stop.status + ':' + stop.reason })
+    dlog(opts.debugDir, 'stop', { ...stop, waitReason, idleStreak, elapsedS: Math.round((Date.now() - T0) / 1000), blueprintNote })
+
+    // 非 idle（运行未收口/预算到点/输入未完成）＝失败停机：不猜成品、不跑 O5、不归档。
+    if (!stop.okToAudit) {
+      checks.push({ cmd: 'O5', target: subjectDir, exit: 1, detail: '未收口，停机不审计（' + stop.status + ':' + stop.reason + '）' })
+    } else {
+      // O5：唯一真相是 ob-run.mjs audit；driver 不再猜最新、不重跑 ob-check/handoff 旧机检。
+      const raw = execCheck('node', [path.join(DEFAULT_BUNDLE, 'tools/ob-run.mjs'), ...obAuditArgs(subjectDir, { singleSheet: !!opts.singleSheet })])
+      audit = obAuditVerdict(raw.exit, raw.detail)
+      dlog(opts.debugDir, 'audit', { exit: audit.exit, ok: audit.ok, detail: audit.detail })
+      checks.push({ cmd: 'ob-run audit', target: subjectDir, exit: audit.ok ? 0 : (audit.exit || 1), detail: audit.detail })
+      for (const c of audit.checks) checks.push({ ...c, target: subjectDir })
+      if (!audit.ok) {
+        stop = obStopDecision({ error: 'O5 审计失败：' + audit.detail })
+      } else {
+        // 归档目标要求**唯一**成品目录：清场已搬走旧成品，多份＝形状不对，不猜最新。
+        archiveTarget = obArchiveTarget(subjectDir)
+        productDirs = archiveTarget.dirs
+        checks.push({ cmd: 'archive-target', target: subjectDir, exit: archiveTarget.ok ? 0 : 1,
+          detail: archiveTarget.ok ? '唯一成品目录 ' + path.basename(archiveTarget.dir) : archiveTarget.reason })
+        if (!archiveTarget.ok) stop = obStopDecision({ error: archiveTarget.reason })
+        else {
+          archived = archiveObProduct(subjectDir, archiveTarget.dir, { queueId: opts.queueId ?? null })
+          dlog(opts.debugDir, 'archive', archived)
+          checks.push({ cmd: 'archive', target: archived.slot ?? subjectDir, exit: archived.ok ? 0 : 1,
+            detail: archived.ok ? (archived.reused ? '复用同槽' : '已搬入基线槽') + ' ' + path.basename(archived.slot) : archived.reason })
+          if (!archived.ok) stop = obStopDecision({ error: '归档失败：' + archived.reason })
+        }
+      }
+    }
+  } catch (err) {
+    stop = obStopDecision({ error: err?.message ?? err })
+    console.error('preset-driver: ob-real 失败 — ' + (err?.message ?? err))
+  } finally {
+    if (child) { const clean = await stopChild(child); if (!clean) console.error('preset-driver: B SIGKILL 兜底') }
+  }
+  const failed = stop.status !== 'idle' || checks.some((c) => c.exit !== 0)
+  try {
+    dlog(opts.debugDir, failed ? 'course.fail' : 'course.done', courseRecord({
+      n: opts.queueItem, course: resolved.name, checks, reason: stop.reason,
+      elapsedS: Math.round((Date.now() - T0) / 1000), peak,
+    }))
+  } catch (e) { console.error('preset-driver: 记录写入失败（不阻断判据）— ' + (e?.message ?? e)) }
+  const verdict = {
+    at: new Date().toISOString(), stage: 'ob-real', subject: resolved.name, subjectDir,
+    sessionId, stop, reason: stop.reason, pendingInput, clean: cleanLog, productDirs,
+    productDir: archiveTarget?.dir ?? null, audit, archived, blueprintNote, checks,
+    verdict: failed ? 'fail' : 'pass',
+  }
+  if (opts.json) console.log(JSON.stringify(verdict, null, 2))
+  else {
+    console.log('ob-real: ' + resolved.name + ' session=' + (sessionId ?? 'n/a') + ' stop=' + stop.status + ' reason=' + stop.reason)
+    if (cleanLog) console.log('  clean: before=' + cleanLog.before + ' after=' + cleanLog.after + ' 基线=' + cleanLog.baselineSlot)
+    console.log('  成品目录：' + productDirs.length + ' 个' + (archiveTarget?.dir ? '，本轮 ' + path.basename(archiveTarget.dir) : ''))
+    console.log('  细目表：' + blueprintNote)
+    if (pendingInput) console.log('  人工问题：' + JSON.stringify(pendingInput).slice(0, 300))
+    for (const c of checks) console.log('  ' + (c.exit === 0 ? 'PASS' : 'FAIL') + '  ' + c.cmd + (c.detail ? '  (' + c.detail.slice(0, 160) + ')' : ''))
+    console.log('  ob-real: ' + (failed ? 'FAIL' : 'PASS'))
+  }
+  return failed ? 1 : 0
+}
+
 
 async function bootCmd(opts) {
   let b
@@ -1016,7 +1397,7 @@ async function bootCmd(opts) {
   return 0
 }
 
-const invokedDirectly = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+const invokedDirectly = isMain(import.meta.url)
 const opts = invokedDirectly ? parseArgs(process.argv.slice(2)) : { cmd: null }
 let code = 2
 if (invokedDirectly) try {
@@ -1026,6 +1407,7 @@ if (invokedDirectly) try {
   else if (opts.cmd === 'hw-verify') code = await hwVerifyCmd(opts)
   else if (opts.cmd === 'res-verify') code = await resVerifyCmd(opts)
   else if (opts.cmd === 'res-real') code = await resRealCmd(opts)
+  else if (opts.cmd === 'ob-real') code = await obRealCmd(opts)
   else if (opts.cmd === 'boot') code = await bootCmd(opts)
   else usage(`未知子命令 ${opts.cmd ?? '（缺）'}`)
 } catch (err) {

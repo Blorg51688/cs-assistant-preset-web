@@ -2,7 +2,7 @@
 
 > 本文所有 `node tools/…`、`bash tools/…` 命令**均以 bundle 根（`cs-assistant-preset-web/`）为 cwd**；在别的目录执行请先 `cd` 过去。
 
-> **唯一权威的"机制与维护"说明。字段清单的唯一真相在 `tools/handoff/schemas.mjs`**（查现状：`node tools/handoff.mjs describe <kind>`）。本文件**不复制字段、不承载任何业务/内容规则**（成品规范在角色 persona 与 `cs-review-check`）。**想在此新增业务规则或字段清单 → 不要；改去对应源头**（否则重蹈 AGENTS.md 膨胀失漂的覆辙）。
+> **机制与维护见本文。字段由资料线 `tools/handoff/schemas.mjs`、作业线 `tools/handoff/hw-schemas.mjs` 和开卷线 `tools/handoff/ob-schemas.mjs` 定义**（查现状：`node tools/handoff.mjs describe <kind>`）。本文件**不复制字段、不承载任何业务/内容规则**（成品规范在角色 persona 与 `cs-review-check`）。**想在此新增业务规则或字段清单 → 不要；改去对应源头**（否则重蹈 AGENTS.md 膨胀失漂的覆辙）。
 
 ## 1. 为什么存在
 「多嘴」：角色派活/回传时把**方法/格式/职责**塞进自由文本任务包 → 接收方误当真、污染产物。解决 = 三件套（缺一不可）：
@@ -17,8 +17,11 @@
 | `tools/handoff/engine.mjs` | 通用引擎：校验/渲染/防火墙/R2 校验/force | 很少（改要谨慎） |
 | `tools/handoff/schemas.mjs` | **声明式规格：kind→字段（唯一真相）** | 改规格只动这里 |
 | `tools/handoff/hw-schemas.mjs` | **作业线规格（六段 HW-*）**；与资料线物理分开，改一条线不碰另一条 | 改作业线规格只动这里 |
+| `tools/handoff/ob-schemas.mjs` | **开卷线规格（OB-*）** | 改开卷线规格只动这里 |
 | `tools/handoff.test.mjs` + `tools/fixtures/handoff/` | 自测 + 真实反例 | 加 kind 时 |
 | `tools/check.sh` 第 8 步 | 跑自测 + kind↔sample↔persona 一致性 | 否 |
+
+开卷成品评估的 `D-obgrade` / `R-obgrade` 与 `D-grade` / `R-grade`、`D-hwgrade` / `R-hwgrade` 同在 `tools/handoff/schemas.mjs` 声明；不为它另立 schema 文件，字段仍以 `describe` 为准。
 
 ## 3. 回执生命周期
 - **出站 fill 类**（任务包/结论）：发送方 `emit <kind> --in facts.json --out _meta/handoff/<from>-to-<to>-<key>.json`（`--key` 可省，默认取 `--out` 文件名）→ 打印路径 + `任务回执：<path>（只读结构化字段）`；**派发消息正文只有一行＝该回执文件的绝对路径，除此之外不得有任何文字**（不写「先 check」「记得」「只发路径」之类）。接收方已「除路径外忽略」仅作兜底，**发送方仍必须只发路径**。回执存 JSON（含公共头 kind/schema/from/to/key/created_at/forced?/facts）。
@@ -26,10 +29,9 @@
 - **回程 R2（长内容）**：按 `describe R2-solve` 的固定分节写 md（分节清单与顺序以 schemas 为准，本文件不复制）→ `check R2-solve <path>` 通过 → 只发路径。
   - 写法细则（主行 vs `>` 讲解、简答用答题要点、多题分块）见 `cs-res-solve` persona。
 - **接收方**：`check <kind> <path>`；`PASS`→只读字段；`FORCED`→标记未干净；`FAIL`→拒收报错。
-- **`phase` 字段（资料线可选，标同种回执的轮次用途）**：
-  - `F1-collect`：`初界` / `定界` / `补采`（`初界`＝首次派工，概览与细采在同一回合里做完；`定界`＝**只在需要改页段时**才发、一次为限，采集员在跑、这条消息它下一步就读到；`补采`＝补卡）。
-  - `F5-fig`：**无 phase**——裁图轮每次派单对应一个 `(区, 块)`，文件名已区分（`-裁图-<块>.json`）。
-  - `F4-verify`：`预审` / `确认` / `裁决`（枚举以 `schemas.mjs` 为准）。**三轮上限、按需确认**：`预审`(r1，按体量适应抽检＝质量门)→`确认`(r2，核 r1 items＋单一目标抽取)→`裁决`(r3，核 r2 items 并下终局)；预审必做并记 `product_sha`；仅当预审 FAIL 或成品在预审后被改才发确认轮（预审 PASS 且成品未动 → 免确认直接收口），确认 FAIL 或成品在确认后被改才发裁决轮。**裁决 FAIL＝终局**：统合之后即便又修、又自检通过也如实报 FAIL、不派 r4。**「被改」的主判＝产物（md ＋ `入选图-<块>.md` 列出的 figures）最后修改时刻晚于预审回执发出时刻**；**md 的 sha 是第二半**（只在明确不符时否决，防 `cp -p`/`touch -r` 把 mtime 停在过去）。单比 sha 会漏掉「修复只落在图上」的情形（md 不动、sha 不变），单比 mtime 又会被改时间骗过——两半都要。确认/裁决轮**只回答「上轮 `items` 是否逐条修净」（确认另加 1 处目标抽取）、禁止扩大核查范围**（未核项仍列）、必须出 `verdict`；末轮 PASS（确认轮或裁决轮，按演进规则）才算收口，仍 FAIL 则如实记 FAIL 交人工。`R3-verify.status`（`completed` / `budget-stopped`、未核不得 PASS）语义见 `cs-res-verify` persona。
+- **资料线轮次字段**以 `handoff describe <kind>` 为准。
+  - `F1-collect` 的 `phase` 表示分区边界阶段，初界和定界各用独立回执；`F5-fig` 用区、块标识裁图派单。操作顺序见采集与协调根提示。
+  - 新 `F4-verify` 必填 `phase`。预审由统合在派单写 `product_sha`，复核在 `R3-verify` 独立记录实读成品的摘要及判定。各轮的核查完成情况都写 `status`。适用场景与终局由 `cs-res-synth`「三轮上限」驱动，`cs-res-verify`「三轮」定义每轮职责，`receipt-crosscheck` 用文件和回执证据判收口。旧回执兼容见 §8。
 
 ## 4. 字段类型
 `id`(短标识) · `int` · `range`(页段/无) · `enum`(枚举) · `text{max}`(单行) · `md{max}`(多行) · `path`/`paths`(路径,可 `exists`) · `list`(字符串数组) · `bool` · `rows[子规格]`(表格行)。
@@ -65,26 +67,43 @@
 | R-audit | audit→dev | fill | 审计结论（items + **uncovered 必填**） |
 | D-grade | dev→grade | fill | 派成品评估 |
 | R-grade | grade→dev | fill | 评估结论 |
-| HW-job | parse→coord | fill | 作业包（`run`＝运行目录，逐层照抄；`source`/`delivery`∈{网页,文件} 定来源与目标；`url/tab/frames/boxes` **仅 `delivery=网页` 时必填**（引擎 `requiredWhen`）；`questions[].no` 是最终答案前缀，**由解析层一次定死**；`questions[].deliver` 记该任务交付格式） |
-| HW-task | coord→worker | fill | 题面包（每题 `out`＝答案文件；`user_rule` 抄用户额外要求；`delivery` 决定工人交入框纯文本还是结构化源；`items[].figure` 不必填（图信息在 `stem`）） |
-| HW-answer | worker→coord | fill | 答案回执（`answers[].{no,path,vc}`；**答案正文不进回执**；`run` 是运行目录路径、`run_mode/run_note` 记实跑结果） |
-| ⚠ 旧回执 | — | — | **2026-11-22 前产出的 `HW-answer` 把实跑结果放在 `run`，与现 schema（`run`=运行目录、`run_mode`=实跑结果）不兼容**：`check` 会报「run 路径不存在」+「run_mode 必填缺失」。回放旧 `_run/` 时按历史产物看待，不要当「回执不合规」处理 |
-| HW-report | coord→parse | fill | 状态报告（状态/失败框/待人工/冲突/提交/`delivery`；文件目标下失败框＝未交付任务号、提交＝`不适用`） |
-| HW-review | worker→verify | fill | 复核包（`no/run/type/stem/answer`；**不带目标维度**——复核与目标无关；多一个字段＝夹带） |
-| HW-verdict | verify→worker | fill | V 回执（`c` 内容轴、`f` 恒 `机判`、`answer_sha` 绑定当次答案文件） |
+| HW-job | parse→coord | fill | 作业包，来源和目标正交。网页目标作答框结构由解析层交接，题号在解析层定。 |
+| HW-task | coord→worker | fill | 题面包，携带交付目标、用户约束和逐题答案路径 |
+| HW-review | worker→verify | fill | 独立内容复核所需的题面、答案文件与图源码。工人用 `fmt` 交接答案源的机检证据 |
+| HW-verdict | verify→worker | fill | 内容复核结论，绑定复核时的答案文件摘要 |
+| HW-answer | worker→coord | fill | 逐题答案文件指针与复核状态，答案正文留在文件 |
+| HW-report | coord→parse | fill | 交付状态与待人工信息，网页/文件目标分别收口 |
+| D-hwgrade | dev→grade | fill | 作业收工成品评估发单给 `cs-hw-grade` |
+| R-hwgrade | grade→dev | fill | `cs-hw-grade` 回传成品质量与覆盖结论 |
+| D-obgrade | dev→ob-grade | fill | 开卷成品评估派单（只读运行目录、源 PDF、成品与细目表；已确认细目表和关注点可选） |
+
+**开卷线可选字段（2026-12-13）**：六个 `OB-*` kind 都有可选 `debug`（调试运行目录绝对路径，空/缺省＝未启用＝完全忽略，逐层照抄；见 `cs-debug-format` 开卷线节）；`OB-write` 另有可选 `source_figures`（本区候选图清单路径，由 `ob-figures.mjs` 导出，编写员据此按图值判据选图）。
+| R-obgrade | ob-grade→dev | fill | 开卷成品评估结论（verdict + 四维评级 + 未核项 + 总评；维度与字段细节以 `describe` 为准） |
+| OB-plan / OB-plan-result | 开卷协调 ↔ 规划 | fill | 规划输入与细目、分区、模板、术语交接 |
+| OB-write / OB-write-result | 开卷协调 ↔ 编写 | fill | 分区编写、点名返工与条目交接 |
+| OB-verify / OB-verify-result | 开卷协调 ↔ 复核 | fill | 草稿复核与点名结论交接（`items[].disposition` = repair / discard / false-positive；后者＝脚本嫌疑经做实不成立，须带 basis；派单可选 `g3_suspects` 嫌疑清单与 `g3_hard` 硬项长句，复核只读、不写进 items；字段形状以 `describe OB-verify` 为准） |
+| OB-planverify / OB-planverify-result | 开卷规划 ↔ 规划复核 | fill | r1 全量→r2 增量→r3 确认；只判结构性/分级，不判内容对错 |
+
+新增 `g3_suspects`（派单可选）与 `false-positive`（复核裁决枚举）均为**非破坏追加**，schema=3 不变、无历史回执迁移（旧回执无这两个字段照常 check PASS）。`g3_hard`（2026-12-21，派单可选 list，载 G3 硬项长句）同为非破坏追加，旧回执无此字段照常 PASS。**
+
+旧 `HW-answer` 回执的读法见 §8。字段、必填和枚举以 `node tools/handoff.mjs describe <kind>` 为准，作业线契约见 [答案 ADR](../../docs/adr/0001-作业线答案落文件-文件即真相源.md) 与 [来源×目标 ADR](../../docs/adr/0002-作业线来源×目标二维与文件交付.md)。
 
 ## 8. 版本与变更记录
+- **2026-12-11（非破坏，不加 schema）· 新增开卷成品评估回执 `D-obgrade` / `R-obgrade`**：只在 `tools/handoff/schemas.mjs` 追加两个 kind，`SCHEMA_VERSION` 不动、引擎不动，无历史回执迁移。`D-obgrade` 由 dev 发往 `ob-grade`，只交路径与可选关注点；`R-obgrade` 由 `ob-grade` 回 dev，`verdict` / `dims` / `uncovered` / `summary` 必填，`dims` 至少 4 行且「检索命中 / 信息密度 / 分级执行 / 打印稳定」四维各出现一次，允许追加行记同维多条依据。**引擎边界**：`rows` 只机械保证行数与行内枚举，不做「按维度值覆盖」校验；四维齐全由评估员 persona 承担，不在 schema 层塞伪实现。自测补 2 个合规样本与 8 条反例（缺 dims、四维缺项、verdict 越界、items.level 越界、缺 uncovered、缺 summary、缺 pdf、focus 超长）+ 1 条追加行正例。
 - **2026-11-24（加必填字段，bump 到 schema=3）· `R-grade` 四维评级结构化**：新增 `dims`（`rows[{dim,grade,basis}]`，`dim` ∈ `体系化与易学|基线比对|耗时|过程产物`，`grade` ∈ `优|良|中|差|N/A`，`basis` ≤120 字），标记 `requiredOnEmit`——**新回执必填、老回执不追溯**。原先四维评级压在 `summary` 散文里（245–324 字），跨轮比不了、出不了趋势。**不加权重、不加总分**：四维量纲不同（评级/分钟/计数），总分是伪精度且会诱导刷分；改为「分维红线」——`体系化与易学` < 良 ⇒ 本轮不达标（修规则的输入，不是交付门）。**引擎新增 `requiredOnEmit` 语义**：`effRequired = required || (strict && requiredOnEmit)`，emit 传 `strict:true`、check 传 `false`。**迁移**：无（旧回执继续 PASS，实测 5 份历史 `R-grade` 均无 `dims` 仍 check 通过）。
 - **2026-11-24（非破坏，不加 schema）· `D-grade.focus` 限定范围**：只写**四维内的观察重点**；流程/正确性问题不进此字段（实测被塞过「B1 缺 F3 派单自解嫌疑」「B5 FAIL 却交付能否接受」，成品评估不该答）。
 - **2026-11-24（破坏性：加必填，bump 到 schema=2）· F4-verify 取证字段收口**：`phase` 由可选→**必填**（缺它则 `product_sha` 的条件必填不触发、「预审后成品被改」整条判据被静默跳过）；`product_sha` 由可选→**预审轮条件必填**（`requiredWhen:{phase:'预审'}`）。**为什么算破坏性**：新写的回执缺这两个字段会被 `emit` 直接拒收（§6.1 第 4 条）。**老回执**：`check` 走 `strict:false`，不追溯执行 `requiredWhen`，历史 47 份 F4 回执照常 PASS——实测 6 课 32 份不会因 `product_sha` 变 FAIL。**迁移**：无（旧回执继续有效，新回执由 emit 强制）。
 - **2026-11-23（非破坏，不加 schema）· 作业线入口二维化**：`HW-job` 增必填 `source`/`delivery`（枚举 网页/文件）与 `questions[].deliver`（可选自由文本，记该任务交付格式）；`url`/`tab`/`frames`/`boxes` 由必填改为**条件必填**（`delivery=网页`，引擎新增顶层 `requiredWhen`，无此声明的字段行为不变）；`HW-task` 增必填 `delivery`、`items[].figure` 降为**可选**（图信息统一进 `stem`，旧回执仍可 check）；`HW-report` 增必填 `delivery`、`submit` 枚举加 `不适用`；`HW-review`/`HW-answer` **不带目标维度**。**老回执**：无 `delivery` 的 `HW-job` 按 `网页` 处理（`hw-reconcile` 向后兼容），不报错。
+- **2026-11-22 前的 `HW-answer`** 把实跑结果放在 `run`。现行回执用 `run` 记录运行目录，`run_mode` 记录实跑结果。查看旧 `_run/` 时按历史产物解释。旧回执走现行 `check` 会报「run 路径不存在」和「run_mode 必填缺失」。
 - **schema=1**：初版，资料线 F1–F4 / R1–R4。
 - **2026-11-23（非破坏，不加 schema）**：`F1-collect.phase` 枚举 `概览/细采` → `初界/定界`（旧名编码的是已删掉的「等邻区放行」两段式）；`R1-collect` 增**必填** `figs_pending`（文本完成轮必须报候选图数）；新增 `F5-fig` / `R5-fig`（入选图驱动的按需裁图）。**老回执**：`R1` 缺 `figs_pending` 会被 `check` 拒——历史目录按历史产物看待，不据此改成品。
+- **2026-12-18（非破坏，不加 schema）**：`R3-verify` 增可选 `suspect_disposition`（rows：`rule`(S1/S23/S25/S46/S50/S?)、`loc`、`verdict`(成立/不成立)、`basis`）——lint 的字串型嫌疑（SUSPECT）逐条做实的留痕。`receipt-crosscheck` 按 `_meta/收口-check.txt` 的 `[Sxx]` 核覆盖：报出的规则在该块预审 R3 无做实记录＝未裁定（exit 1）；新式回执在案却缺 `收口-check.txt` 亦判违规（不得静默免检）。判据问句与正反例见 `check.mjs` 头部 SUSPECT 段。
 - **2026-11-17（非破坏，不加 schema）**：`R3-verify` 增可选 `status`（`completed` / `budget-stopped`）。语义（何时填哪个、为何 `budget-stopped` 不得 PASS）以 `cs-res-verify` persona 为准；字段在 schema 层保持可选（老回执不破），但**判 `PASS` 却缺 `status` 时 `receipt-crosscheck` 判未裁定（exit 1）**——没有 status 就无法证明三条判据都核过（历史课程目录的老回执无 `status`，跑 crosscheck 会判未裁定，属预期；别据此改历史成品）。
 - 破坏性变更：bump `schema` + 更新 fixtures + 此节记迁移 + 结构性改派 `subagent_audit`。
 
 ## 9. 治理与边界（防滥用，照 AGENTS.md 教训）
-1. **单一真相 = `schemas.mjs`**；persona/本文件只引用 kind，**禁止复制字段清单**（复制→漂移→冲突）。
+1. 字段以对应的 schema 为准。persona 和维护文档用 kind 与 `describe` 指向现行契约。
+   - **两个 describe 分工不同，别混**：`node tools/handoff.mjs describe <kind>` 讲**派单/回执整张长什么样**（字段、必填、枚举、exists）；`node tools/ob-task.mjs describe <kind>` 讲**叶子这一侧要做什么**——上半是**派单契约**（它收到哪些文件；签发下级派单时填哪些字段），下半是**提交契约**（它要交哪些字段，含回执 schema 之外的 payload 主体如 `topics`/`entries`）。**叶子查契约用后者**；开发与文档核对 schema 用前者。
 2. **本文件只讲机制/生命周期/扩展/治理**；**禁止在此堆业务或内容规范**。
 3. **变更门禁**：改 schema → 更 fixtures → `handoff.test` + `check.sh` 全绿。
 4. **防悬空**：`check.sh` 一致性测试保证 kind、样本、persona 引用三方对齐；未知 kind/schema 一律报错并列可用项。

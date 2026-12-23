@@ -149,6 +149,46 @@ const DENY = {
     prefixes: ['deck_', 'session_', 'anysearch_', 'terminal_'],
     exact: ['suggest_next_steps', 'read_pdf', 'async_parse_pdf'],
   },
+
+  // 开卷协调只在本地编排与派发。摄取、装配、Chromium 渲染和机检由脚本执行。
+  // ask_user_question 是它向用户要决策的唯一形态（插件在 preset-cs-ob-coord.plugins 挂载），不得裁掉。
+  'cs-ob-coord': {
+    prefixes: ['deck_', 'session_', 'anysearch_', 'terminal_'],
+    exact: ['suggest_next_steps', 'read_pdf', 'async_parse_pdf'],
+  },
+
+  // 开卷规划只读笔记、提纲和摄取脚本的单元摘要，写细目表、分区表与骨架。
+  // 不读图（2026-12-13 审计 P1）：候选图/图值归编写与复核，规划看 ingest 的 images 路径即可。
+  'cs-ob-plan': {
+    prefixes: ['deck_', 'session_', 'anysearch_', 'terminal_'],
+    exact: ['suggest_next_steps', 'read_pdf', 'async_parse_pdf', 'read_image'],
+  },
+
+  // 开卷编写只读派定分区的材料与任务包，写本区条目与回执。
+  'cs-ob-write': {
+    prefixes: ['deck_', 'session_', 'anysearch_', 'terminal_'],
+    exact: ['suggest_next_steps', 'read_pdf', 'async_parse_pdf'],
+  },
+
+  // 开卷复核只读草稿、细目表和本地源，bash 用于读源和发回执。预设关闭自身 fs 写；
+  // 这里同时挡住继承层可能出现的 write/edit。v1 源是 pptx/docx/txt，无须 MinerU。
+  'cs-ob-verify': {
+    prefixes: ['deck_', 'session_', 'anysearch_', 'terminal_'],
+    exact: ['suggest_next_steps', 'read_pdf', 'async_parse_pdf', 'write', 'edit'],
+  },
+
+  // 开卷规划复核（2026-12-20）只读 blueprint 与单元清单，判结构性；写已结构性关闭，继承层一并挡。
+  'cs-ob-planverify': {
+    prefixes: ['deck_', 'session_', 'anysearch_', 'terminal_'],
+    exact: ['suggest_next_steps', 'read_pdf', 'async_parse_pdf', 'write', 'edit'],
+  },
+
+  // 开卷成品评估（开发线，按需）只读运行目录、回执与成品，产出 pass/fail + P0/P1/P2。
+  // 预设关闭自身 fs 写；继承层 write/edit 与 mineru 一并挡住，避免越权改成品或回源重做机检。
+  'cs-ob-grade': {
+    prefixes: ['deck_', 'session_', 'anysearch_', 'terminal_'],
+    exact: ['suggest_next_steps', 'read_pdf', 'async_parse_pdf', 'write', 'edit'],
+  },
 }
 
 // 开发维护预设 cs-dev：不设屏蔽。office/mineru/archify 等特征工具已改为「按预设显式挂载、
@@ -160,8 +200,13 @@ const DENY = {
  *   - 解析层 cs-hw-parse：只读（snapshot/screenshot/get_text/list_tabs/wait/follow_tab）
  *   - 协调层 cs-hw-coord：读写全给（开哈希页、填作答框、读回验证）
  *   - 工人 / 复核员：全禁（用户与解析层在用浏览器，子代理并行点击会互相打断）
+ *   - 开卷线生产四角色与成品评估：全禁（本地生产/只读评估，渲染走脚本）
  */
-const BROWSER_DENY_PRESETS = new Set(['cs-hw-worker', 'cs-hw-verify', 'cs-res-collect', 'cs-res-synth', 'cs-res-verify', 'cs-res-solve', 'cs-res-grade', 'cs-hw-grade', 'cs-dev-audit'])
+const BROWSER_DENY_PRESETS = new Set([
+  'cs-hw-worker', 'cs-hw-verify', 'cs-res-collect', 'cs-res-synth', 'cs-res-verify', 'cs-res-solve',
+  'cs-res-grade', 'cs-hw-grade', 'cs-dev-audit',
+  'cs-ob-coord', 'cs-ob-plan', 'cs-ob-write', 'cs-ob-verify', 'cs-ob-planverify', 'cs-ob-grade',
+])
 const BROWSER_READ_KEEP = new Set([
   'browser_snapshot',
   'browser_screenshot',

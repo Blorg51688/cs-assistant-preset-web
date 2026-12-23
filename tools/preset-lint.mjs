@@ -8,7 +8,7 @@ import fs from 'node:fs'
 import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 let yaml
-try { yaml = require('js-yaml') } catch { yaml = require(require('path').join(process.env.DSH_ROOT||require('path').join(process.env.HOME||'','.npm-global/lib/node_modules/@deepseek-ai/dsh'),'node_modules','js-yaml')) }
+try { yaml = require('js-yaml') } catch { yaml = require('/home/blorg/.npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/js-yaml') }
 
 const doc = yaml.load(fs.readFileSync('cordis.patch.yml', 'utf8').replace(/!!js [^\n]+/g, 'null'))
 const presets = []

@@ -186,6 +186,15 @@ export const SCHEMAS = {
         suggest: { type: 'text', max: 200, content: true, required: false },
       } },
       passed:  { type: 'list', max: 80, content: true, required: false },
+      // SUSPECT 做实留痕（2026-12-18 审计 P1）：lint 报出的字串型嫌疑必须逐条落 verdict+basis。
+      // 稳定 ID 取 check.mjs 的 rule（S1/S23/S25/S46/S50），与收口-check.txt 的 [Sxx] 对齐。
+      // 无此字段＝没做实；crosscheck 按收口-check.txt 的 SUSPECT 规则集核覆盖（缺一条即未裁定）。
+      suspect_disposition: { type: 'rows', required: false, row: {
+        rule:    { type: 'enum', values: ['S1','S23','S25','S46','S50','S?'], required: true },
+        loc:     { type: 'text', max: 80, required: true },
+        verdict: { type: 'enum', values: ['成立','不成立'], required: true },
+        basis:   { type: 'text', max: 200, content: true, required: true },
+      } },
       round:   { type: 'int', required: false },
       // 预审轮记成品 sha256，两个用途：① 对账「统合声明交的那版 == 复核实际读的那版」；
       // ② 免确认轮判据的**第二半证据**（主判是产物最后修改时刻；sha 不单独决定，但**不符即否决**——
@@ -280,6 +289,47 @@ export const SCHEMAS = {
       compare: { type: 'md', max: 800, content: true, required: false },
       timing:  { type: 'md', max: 600, content: true, required: false },
       process: { type: 'md', max: 600, content: true, required: false },
+    },
+  },
+
+  // 开卷成品评估：开发线 → 评估员。只读运行目录、源 PDF、成品与细目表，结论由评估员看盘得出。
+  // 与 D-grade/R-grade、D-hwgrade/R-hwgrade 同处本文件；只加 kind，schema 号不动。
+  'D-obgrade': {
+    from: 'dev', to: 'ob-grade', mode: 'fill',
+    fields: {
+      run:                 { type: 'path', exists: true, required: true },
+      pdf:                 { type: 'path', exists: true, required: true },
+      product_root:        { type: 'path', exists: true, required: true },
+      blueprint:           { type: 'path', exists: true, required: true },
+      receipt_out:         { type: 'path', requiredOnEmit: true },
+      baseline:            { type: 'path', exists: true },
+      cases:               { type: 'path', exists: true },
+      confirmed_blueprint: { type: 'path', exists: true, required: false },
+      // 只写四维内的观察重点（检索命中/信息密度/分级执行/打印稳定）；流程/正确性问题不进这里。
+      focus:               { type: 'text', max: 200, required: false },
+    },
+  },
+
+  // 评估员 → 开发线：只读判定，不重做生产/复核。dims 至少四行；四个核心维度各出现一次，允许追加行记同维多条依据。
+  'R-obgrade': {
+    from: 'ob-grade', to: 'dev', mode: 'fill',
+    fields: {
+      verdict: { type: 'enum', values: ['PASS', 'FAIL'], required: true },
+      items: { type: 'rows', required: false, row: {
+        level:   { type: 'enum', values: ['P0','P1','P2'], required: true },
+        dim:     { type: 'id', required: true },
+        file:    { type: 'text', max: 160, required: true },
+        problem: { type: 'md', max: 300, content: true, required: true },
+        basis:   { type: 'md', max: 300, content: true, required: true },
+      } },
+      dims: { type: 'rows', required: true, min: 4, cover: 'dim', row: {
+        dim:   { type: 'enum', values: ['检索命中','信息密度','分级执行','打印稳定'], required: true },
+        grade: { type: 'enum', values: ['优','良','中','差','N/A'], required: true },
+        basis: { type: 'text', max: 120, content: true, required: true },
+      } },
+      // 未核项必须表态：空数组＝都核过；不填＝沉默。
+      uncovered: { type: 'list', max: 200, content: true, required: true },
+      summary:   { type: 'text', max: 300, content: true, required: true },
     },
   },
 };

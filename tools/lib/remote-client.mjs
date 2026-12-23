@@ -33,7 +33,7 @@ export function resolveDshRoot() {
     // …/<root>/lib/bin.js
     return path.resolve(path.dirname(real), '..')
   } catch {
-    return process.env.DSH_ROOT ?? path.join(process.env.HOME ?? '', '.npm-global/lib/node_modules/@deepseek-ai/dsh')
+    return '/home/blorg/.npm-global/lib/node_modules/@deepseek-ai/dsh'
   }
 }
 
@@ -76,8 +76,14 @@ export function diskPresetIds(patchFile, { prefix = 'cs-' } = {}) {
 const BOOT_URL = /^dsh web: (https?:\/\/\S+)$/
 const PROBE_PORTS = new Set([3080, 3081, 3090, 14389, 43189])
 
-export function bootWeb({ dsh = 'dsh', cwd, env = process.env, timeoutMs = 90_000 } = {}) {
-  const child = spawn(dsh, ['--profile', 'web', '--port', '0', '--no-open'], {
+export function bootWeb({ dsh = 'dsh', cwd, env = process.env, timeoutMs = 90_000, patch } = {}) {
+  // `--patch <path>` 是 dsh CLI 官方的「profile 层之后的额外 patch-list overlay」：
+  // 只作用于这个 B，不写 profile、不影响 A/手动会话。自驱动入口路由靠它钉住（entry-route.mjs）。
+  // --patch 是 launcher 选项，必须放在 app 参数（--port/--no-open）之前；放末尾会被当成 web app 参数 → unknown option。
+  const args = ['--profile', 'web']
+  if (patch) args.push('--patch', patch)
+  args.push('--port', '0', '--no-open')
+  const child = spawn(dsh, args, {
     cwd, env, stdio: ['ignore', 'pipe', 'pipe'],
   })
   const stop = () => stopChild(child)

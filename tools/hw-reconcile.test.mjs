@@ -372,6 +372,20 @@ function build({ taskNos = ['1', '2'], answerNos = ['1', '2'], boxes = [0, 1], m
 }
 
 
+
+// C15 题号漂移：task.no 必须是 job.questions[].no 的子集（2026-12-03 Ch5 作业 30m 双做根因）
+{
+  const b = build({ taskNos: ['7', '15'], answerNos: ['7', '15'], boxes: [0, 1], mapTargets: [0, 1] });
+  // 作业包 questions 是 1/2，而 task 用了教材号 7/15
+  const rc = join(b.run, '回执');
+  const jobFile = join(rc, 'HW-job-H1.json');
+  const job = JSON.parse(readFileSync(jobFile, 'utf8'));
+  job.facts.questions = [{ no: '1', type: '计算', fig: false, stem: '题1', src: '无', doubt: '无' },
+                         { no: '2', type: '计算', fig: false, stem: '题2', src: '无', doubt: '无' }];
+  writeFileSync(jobFile, JSON.stringify(job));
+  const r = reconcile(b.run, { map: b.map });
+  ok('C15 抓「题面包用了作业包没有的题号」', r.hard.some((x) => x.startsWith('C15')));
+}
 console.log(`hw-reconcile.test: ${pass}/${pass} assertions passed`);
 rmSync(T, { recursive: true, force: true });
 if (fails.length) { console.error('hw-reconcile.test: FAILED\n - ' + fails.join('\n - ')); process.exit(1); }
