@@ -5,7 +5,7 @@ description: 开卷线 dev 专属内容：清场/评估/自驱动/派责任审�
 
 # cs-dev-line-ob · 开卷线
 
-> 本 skill = 通用层 + 本文件。跨线规则（结构性改动先问一轮、仓库地图、当前主结构、工具管理、变更纪律、沟通、下洗要点、责任审计约束、三层跨线边界）只在 `cs-dev` 通用 persona 与 `docs/agents/persona-maintenance.md`，本文件不复制。
+> 本 skill = 通用层 + 本文件。跨线规则只在 `cs-dev` 通用 persona 与 `docs/agents/persona-maintenance.md`，本文件不复制（清单见 ⑤）。
 
 ## ① 触发落点（旧口令精确映射；旧词已停用，不是别名，不得作为触发词使用）
 

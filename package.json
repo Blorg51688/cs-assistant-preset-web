@@ -1,6 +1,6 @@
 {
   "name": "cs-assistant-preset-web",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": false,
   "type": "module",
   "engines": {
@@ -16,7 +16,7 @@
       "patch": "./cordis.patch.yml"
     }
   },
-  "description": "计科助手（Web 版）预设族：四级作业线 + 资料整理线的 DSH 预设插件包",
+  "description": "计科助手（Web 版）预设族：作业线 + 资料线 + 开卷线 + 开发维护线（单一 cs-dev + 线别 skill）",
   "repository": {
     "type": "git",
     "url": "https://github.com/Blorg51688/cs-assistant-preset-web.git"

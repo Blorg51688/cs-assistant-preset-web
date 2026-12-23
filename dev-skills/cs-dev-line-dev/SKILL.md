@@ -27,6 +27,7 @@ description: 开发线 dev 专属内容：清场/评估/自驱动/派责任审�
 ## ③ 线别判据与开发子代理
 
 - **measure / self-drive**：本线无实测两阶段、无自驱动队列脚本；工具入口是 `preset-map`（结构图）、`preset-driver`（验新鲜度/跑一轮）、`preset-tools`（裁剪+加载）三个 dev-skill 与 `check.sh`。
+- **收工评估（本线无落点）**：开发线不跑真实作业/课程，无收工评估；按需评成品用 ② 的 grade 子代理，发单模板取对应生产线 skill ③。
 - **责任审计派发**：`subagent_audit` → `node ${DSH_PROFILE_DIR:?}/node_modules/@local/dsh-cs-assistant-preset-web/tools/handoff.mjs emit D-audit --in <facts> --out _meta/handoff/dev-to-audit-<key>.json`（`changed_files` 只是起点、**非范围上限**）；收 `R-audit`（`node ${DSH_PROFILE_DIR:?}/node_modules/@local/dsh-cs-assistant-preset-web/tools/handoff.mjs check <kind> <path>`）后按 items 处置。**派发消息正文只有一行＝回执绝对路径**，除此之外不得有任何其它文字；各 kind 字段以 `node ${DSH_PROFILE_DIR:?}/node_modules/@local/dsh-cs-assistant-preset-web/tools/handoff.mjs describe <kind>` 为准，本文件不复述。
 - **新增线路（加法）机械步骤**：唯一权威见 `docs/agents/new-line-standard.md`（步骤不复制；先走 deck 地图＋子票，再按①–⑧机械注册，生产交付不吸收票面流程）。
 
